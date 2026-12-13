@@ -59,7 +59,7 @@ def test_streamable_http_discovery_and_sequential_calls(mcp_url):
             by_name = {tool.name: tool for tool in discovered}
             assert set(by_name) == {
                 "get_catalog", "query_benchmarks", "recommend_deployment",
-                "estimate_deployment_cost",
+                "estimate_deployment_cost", "summarize_benchmarks",
             }
             for tool in discovered:
                 Draft202012Validator.check_schema(tool.input_schema)
@@ -79,7 +79,8 @@ def test_streamable_http_discovery_and_sequential_calls(mcp_url):
                     elif isinstance(item, list):
                         stack.extend(item)
             assert by_name["get_catalog"].input_schema.get("required", []) == []
-            for name in ("query_benchmarks", "recommend_deployment", "estimate_deployment_cost"):
+            for name in ("query_benchmarks", "recommend_deployment", "estimate_deployment_cost",
+                         "summarize_benchmarks"):
                 assert by_name[name].input_schema["required"] == ["request"]
             recommendation_schema = by_name["recommend_deployment"].input_schema
             assert recommendation_schema["$defs"]["RecommendationRequest"]["required"] == [
@@ -190,7 +191,7 @@ def test_streamable_http_discovery_and_sequential_calls(mcp_url):
         async with Client(mcp_url, mode="legacy") as legacy_client:
             assert legacy_client.protocol_version
             assert legacy_client.server_capabilities.tools is not None
-            assert len((await legacy_client.list_tools()).tools) == 4
+            assert len((await legacy_client.list_tools()).tools) == 5
 
     asyncio.run(check())
 

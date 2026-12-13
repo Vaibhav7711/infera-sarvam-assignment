@@ -6,10 +6,16 @@ import asyncio
 import os
 import time
 
+import httpx
+
 from openai import (APIConnectionError, APITimeoutError, AsyncOpenAI, BadRequestError,
                     InternalServerError, RateLimitError)
 
 from .provider import ModelReply, ModelToolCall
+
+
+class ProviderUnreachable(Exception):
+    """The provider could not be reached or did not answer, after one bounded retry."""
 
 
 class ProviderRateLimited(Exception):
@@ -65,8 +71,10 @@ class OpenAICompatibleProvider:
         key = api_key or os.getenv(self.key_env)
         if not key:
             raise ValueError(f"{self.key_env} is required for live model calls")
+        # A 10 s connect budget tolerates slow networks; the agent's per-call deadline still bounds it.
         self.client = AsyncOpenAI(api_key=key, base_url=base_url or self.default_base_url,
-                                  max_retries=0, http_client=http_client)
+                                  max_retries=0, http_client=http_client,
+                                  timeout=httpx.Timeout(60.0, connect=10.0))
         self.model = model or self.default_model
 
     async def complete(self, messages: list[dict], tools: list[dict], *, timeout: float) -> ModelReply:
@@ -102,7 +110,11 @@ class OpenAICompatibleProvider:
                     # A malformed model-generated tool call is stochastic; one retry is bounded.
                     if attempt or not _is_tool_use_failure(exc):
                         raise
-                except (APITimeoutError, APIConnectionError, InternalServerError):
+                except (APITimeoutError, APIConnectionError) as exc:
+                    if attempt:
+                        raise ProviderUnreachable(type(exc).__name__) from None
+                    await asyncio.sleep(min(0.5, timeout / 10))
+                except InternalServerError:
                     if attempt:
                         raise
                     await asyncio.sleep(min(0.5, timeout / 10))

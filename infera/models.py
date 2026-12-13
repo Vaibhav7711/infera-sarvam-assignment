@@ -54,6 +54,32 @@ class BenchmarkQuery(StrictModel):
     offset: int = Field(default=0, ge=0, description="Zero-based pagination offset.")
 
 
+SummaryMetric = Literal[
+    "request_throughput", "output_token_throughput",
+    "p99_ttft_ms", "p90_ttft_ms", "median_ttft_ms", "mean_ttft_ms",
+    "p99_tpot_ms", "p90_tpot_ms", "median_tpot_ms", "mean_tpot_ms",
+    "p99_itl_ms", "p90_itl_ms", "median_itl_ms", "mean_itl_ms",
+    "p99_e2el_ms", "p90_e2el_ms", "median_e2el_ms", "mean_e2el_ms",
+]
+
+
+class BenchmarkSummaryRequest(StrictModel):
+    metric: SummaryMetric = Field(description=(
+        "Run-level metric to summarize. Latency metrics are one statistic per run over that run's "
+        "requests (P99, P90, median or mean); the dataset has no P95. Throughput is per run."))
+    model: CatalogValue | None = Field(default=None, description="Exact catalog model identifier.")
+    profile: CatalogValue | None = Field(default=None, description="Exact workload profile identifier.")
+    hardware: CatalogValue | None = Field(default=None, description="Exact hardware configuration identifier.")
+    engine: CatalogValue | None = Field(default=None, description="Exact serving engine identifier.")
+    concurrency: int | None = Field(default=None, ge=1, description="Concurrent requests in the measured run.")
+    group_by: Literal["profile", "hardware", "engine", "concurrency"] | None = Field(
+        default=None, description="Optional grouping; statistics are computed per group across all its runs.")
+    quality_mode: Literal["validated", "exploratory"] = Field(
+        default="validated", description="Validated by default; exploratory includes quality-flagged runs.")
+    limit: int = Field(default=20, ge=1, le=50, description="Maximum returned groups, at most 50.")
+    offset: int = Field(default=0, ge=0, description="Zero-based group pagination offset.")
+
+
 class RecommendationRequest(StrictModel):
     model: CatalogValue = Field(description="Exact catalog model identifier.")
     profile: CatalogValue = Field(description="Exact workload profile identifier.")

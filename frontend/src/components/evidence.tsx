@@ -10,8 +10,9 @@ import {
   Sparkles,
   Table2,
 } from "lucide-react";
-import { CostRow, CoverageRow, Evidence, RunRow } from "../api";
+import { CostRow, CoverageRow, Evidence, GroupRow, RunRow } from "../api";
 import { DOMAIN_STATUS, REASONS, constraintChips, int, ms, num, priceSource, usd } from "../format";
+import { formatValue, metricLabel, recommendationHeading } from "../selection";
 import { Chip, Metric, Pill, RunId, SectionLabel, cx } from "./ui";
 
 const card = "rounded-xl border border-zinc-200 bg-white";
@@ -88,21 +89,50 @@ function margins(row: RunRow): string[] {
   return out;
 }
 
-function RunTable({ rows, highlightFirst, showPrice }: { rows: RunRow[]; highlightFirst?: boolean; showPrice?: boolean }) {
+function RunTable({
+  rows,
+  highlightFirst,
+  showPrice,
+  extended,
+  sortBy,
+}: {
+  rows: RunRow[];
+  highlightFirst?: boolean;
+  showPrice?: boolean;
+  extended?: boolean;
+  sortBy?: string;
+}) {
+  // Mixed-scope results need model and profile columns to stay unambiguous.
+  const showModel = new Set(rows.map((r) => r.model)).size > 1;
+  const showProfile = new Set(rows.map((r) => r.profile)).size > 1;
+  const head = (key: string, label: string, right = true) => (
+    <th
+      scope="col"
+      aria-sort={sortBy === key ? "descending" : undefined}
+      className={cx("px-3 py-2 font-medium", right && "text-right", sortBy === key && "text-indigo-700")}
+    >
+      {label}
+    </th>
+  );
+  const cell = "px-3 py-2 text-right tabular-nums text-zinc-700";
   return (
     <div className="overflow-x-auto rounded-lg border border-zinc-200">
       <table className="w-full min-w-[720px] whitespace-nowrap text-left text-sm">
         <thead className="bg-zinc-50 text-xs text-zinc-500">
           <tr>
             {highlightFirst && <th scope="col" className="px-3 py-2 font-medium">Rank</th>}
-            <th scope="col" className="px-3 py-2 font-medium">Hardware</th>
-            <th scope="col" className="px-3 py-2 font-medium">Engine</th>
-            <th scope="col" className="px-3 py-2 text-right font-medium">Concurrency</th>
-            <th scope="col" className="px-3 py-2 text-right font-medium">Req/s</th>
-            <th scope="col" className="px-3 py-2 text-right font-medium">P99 TTFT</th>
-            <th scope="col" className="px-3 py-2 text-right font-medium">P99 TPOT</th>
-            <th scope="col" className="px-3 py-2 text-right font-medium">P99 end-to-end</th>
-            {showPrice && <th scope="col" className="px-3 py-2 text-right font-medium">$/hour</th>}
+            {showModel && head("model", "Model", false)}
+            {showProfile && head("profile", "Profile", false)}
+            {head("hardware", "Hardware", false)}
+            {head("engine", "Engine", false)}
+            {head("concurrency", "Concurrency")}
+            {head("request_throughput", "Req/s")}
+            {extended && head("output_token_throughput", "Output tok/s")}
+            {head("p99_ttft_ms", "P99 TTFT")}
+            {head("p99_tpot_ms", "P99 TPOT")}
+            {extended && head("p99_itl_ms", "P99 ITL")}
+            {head("p99_e2el_ms", "P99 end-to-end")}
+            {showPrice && head("hourly_usd", "$/hour")}
             <th scope="col" className="px-3 py-2 font-medium">Run ID</th>
           </tr>
         </thead>
@@ -110,14 +140,18 @@ function RunTable({ rows, highlightFirst, showPrice }: { rows: RunRow[]; highlig
           {rows.map((r, i) => (
             <tr key={r.run_id} className={cx(highlightFirst && i === 0 && "bg-indigo-50/40")}>
               {highlightFirst && <td className="px-3 py-2 font-medium text-zinc-900">{i + 1}</td>}
+              {showModel && <td className="px-3 py-2 text-zinc-900">{r.model}</td>}
+              {showProfile && <td className="px-3 py-2 text-zinc-700">{r.profile}</td>}
               <td className="px-3 py-2 font-medium text-zinc-900">{r.hardware}</td>
               <td className="px-3 py-2 text-zinc-700">{r.engine}</td>
-              <td className="px-3 py-2 text-right tabular-nums text-zinc-700">{int(r.concurrency)}</td>
-              <td className="px-3 py-2 text-right tabular-nums text-zinc-900">{num(r.request_throughput)}</td>
-              <td className="px-3 py-2 text-right tabular-nums text-zinc-700">{ms(r.p99_ttft_ms)}</td>
-              <td className="px-3 py-2 text-right tabular-nums text-zinc-700">{ms(r.p99_tpot_ms)}</td>
-              <td className="px-3 py-2 text-right tabular-nums text-zinc-700">{ms(r.p99_e2el_ms)}</td>
-              {showPrice && <td className="px-3 py-2 text-right tabular-nums text-zinc-700">{r.hourly_usd == null ? "No price" : usd(r.hourly_usd)}</td>}
+              <td className={cell}>{int(r.concurrency)}</td>
+              <td className={cx(cell, "text-zinc-900")}>{num(r.request_throughput)}</td>
+              {extended && <td className={cell}>{num(r.output_token_throughput, 0)}</td>}
+              <td className={cell}>{ms(r.p99_ttft_ms)}</td>
+              <td className={cell}>{ms(r.p99_tpot_ms)}</td>
+              {extended && <td className={cell}>{r.p99_itl_ms == null ? "Not measured" : ms(r.p99_itl_ms)}</td>}
+              <td className={cell}>{ms(r.p99_e2el_ms)}</td>
+              {showPrice && <td className={cell}>{r.hourly_usd == null ? "No price" : usd(r.hourly_usd)}</td>}
               <td className="px-3 py-2">
                 <code className="font-mono text-xs text-zinc-600">{r.run_id}</code>
               </td>
@@ -133,7 +167,6 @@ export function RecommendationView({ item }: { item: Evidence }) {
   const rows = item.rows as unknown as RunRow[];
   const top = rows[0];
   if (!top) return <OutcomeView item={item} />;
-  const byCost = item.applied_constraints.objective === "min_hourly_cost";
   const missing = (item.metadata.missing_price_hardware as string[] | undefined) ?? [];
   const runWarnings = item.warnings.filter((w) => !w.startsWith("Cost ranking covers priced"));
   return (
@@ -142,7 +175,7 @@ export function RecommendationView({ item }: { item: Evidence }) {
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-zinc-100 px-5 pb-4 pt-4">
           <div className="min-w-0">
             <SectionLabel icon={<Sparkles className="size-3.5 text-indigo-600" aria-hidden />}>
-              {byCost ? "Lowest-cost qualifying configuration" : "Highest-throughput qualifying configuration"}
+              {recommendationHeading(item)}
             </SectionLabel>
             <h3 className="mt-1.5 text-lg font-semibold text-zinc-900">
               {top.hardware} <span className="font-normal text-zinc-400">·</span> {top.engine}
@@ -371,9 +404,76 @@ export function QueryView({ item }: { item: Evidence }) {
             Showing {int(m.returned_records)} of {int(m.matched_records)} matching {m.quality_mode === "validated" ? "validated " : ""}runs
           </span>
         </div>
-        <RunTable rows={rows} />
+        <RunTable rows={rows} extended sortBy={item.applied_constraints.sort_by as string | undefined} />
       </section>
       <ConstraintChips constraints={item.applied_constraints} label="Filters" />
+      <Warnings warnings={item.warnings} />
+    </div>
+  );
+}
+
+export function SummaryView({ item }: { item: Evidence }) {
+  const s = item.summary;
+  if (!s) return <OutcomeView item={item} />;
+  const groups = item.rows as unknown as GroupRow[];
+  const groupLabel = { profile: "Workload profile", hardware: "Hardware", engine: "Engine", concurrency: "Concurrency" }[
+    s.group_by ?? ""
+  ];
+  const value = (v: number) => formatValue(v, s.unit);
+  return (
+    <div className="space-y-4">
+      <article className={card} aria-label="Performance summary">
+        <div className="border-b border-zinc-100 px-5 py-4">
+          <SectionLabel icon={<Table2 className="size-3.5 text-indigo-600" aria-hidden />}>
+            {metricLabel(s.metric)} · summary across runs
+          </SectionLabel>
+          <dl className="mt-3 grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-5">
+            <Metric label="Runs summarized" value={int(s.overall.count)} />
+            <Metric label="Workload profiles" value={int(s.overall.profiles)} />
+            <Metric label="Minimum" value={value(s.overall.min)} />
+            <Metric label="Median" value={value(s.overall.median)} />
+            <Metric label="Maximum" value={value(s.overall.max)} />
+          </dl>
+        </div>
+        {groups.length > 0 && (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[560px] whitespace-nowrap text-left text-sm">
+              <caption className="sr-only">{metricLabel(s.metric)} by {groupLabel}</caption>
+              <thead className="bg-zinc-50 text-xs text-zinc-500">
+                <tr>
+                  <th scope="col" className="px-5 py-2 font-medium">{groupLabel}</th>
+                  <th scope="col" className="px-3 py-2 text-right font-medium">Runs</th>
+                  <th scope="col" className="px-3 py-2 text-right font-medium">Minimum</th>
+                  <th scope="col" className="px-3 py-2 text-right font-medium">Median</th>
+                  <th scope="col" className="px-5 py-2 text-right font-medium">Maximum</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-100">
+                {groups.map((g) => (
+                  <tr key={String(g.group)}>
+                    <td className="px-5 py-2 font-medium text-zinc-900">{g.group}</td>
+                    <td className="px-3 py-2 text-right tabular-nums text-zinc-700">{int(g.count)}</td>
+                    <td className="px-3 py-2 text-right tabular-nums text-zinc-700">{value(g.min)}</td>
+                    <td className="px-3 py-2 text-right tabular-nums text-zinc-900">{value(g.median)}</td>
+                    <td className="px-5 py-2 text-right tabular-nums text-zinc-700">{value(g.max)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <div className="space-y-1 border-t border-zinc-100 bg-zinc-50/60 px-5 py-3 text-xs text-zinc-600">
+          {item.assumptions.map((a) => (
+            <p key={a}>{a}</p>
+          ))}
+          {typeof item.metadata.group_count === "number" && groups.length < (item.metadata.group_count as number) && (
+            <p className="tabular-nums">
+              Showing {groups.length} of {int(item.metadata.group_count)} groups.
+            </p>
+          )}
+        </div>
+      </article>
+      <ConstraintChips constraints={item.applied_constraints} label="Scope" />
       <Warnings warnings={item.warnings} />
     </div>
   );
@@ -437,6 +537,8 @@ export function EvidenceView({ item }: { item: Evidence }) {
       return <CostView item={item} />;
     case "get_catalog":
       return <CatalogView item={item} />;
+    case "summarize_benchmarks":
+      return <SummaryView item={item} />;
     default:
       return <QueryView item={item} />;
   }

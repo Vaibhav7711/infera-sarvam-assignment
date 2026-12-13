@@ -12,7 +12,7 @@ from pydantic import Field
 
 from .analytics import BenchmarkAnalytics
 from .database import initialize_database
-from .models import BenchmarkQuery, CostRequest, RecommendationRequest
+from .models import BenchmarkQuery, BenchmarkSummaryRequest, CostRequest, RecommendationRequest
 from .mcp_validation import StrictToolArguments
 from .repository import BenchmarkRepository
 
@@ -56,17 +56,34 @@ def create_server(database_path: Path = DEFAULT_DATABASE) -> MCPServer:
 
     @server.tool(
         description=(
-            "Retrieve measured benchmark runs with filters, sort order, and pagination. "
+            "List individual measured benchmark runs with filters, sort order, and pagination. "
+            "Use for run lookups and top-N lists of specific runs. For general performance "
+            "questions (typical, range, or comparison across groups) use summarize_benchmarks; "
+            "for constrained deployment decisions use recommend_deployment. "
             "Default quality_mode is validated. Exploratory mode includes flagged runs "
             "but excludes invalid values of the sorted metric. All mode exposes raw "
-            "runs and sorts invalid metric values last. Latency limits use milliseconds. "
-            "Use for evidence or lookups, not for multi-constraint recommendations."
+            "runs and sorts invalid metric values last. Latency limits use milliseconds."
         ),
         annotations=READ_ONLY,
         structured_output=True,
     )
     def query_benchmarks(request: BenchmarkQuery) -> dict[str, Any]:
         return analytics.query_benchmarks(request)
+
+    @server.tool(
+        description=(
+            "Summarize one run-level metric across ALL matching measured runs: count, minimum, "
+            "median and maximum, optionally grouped by workload profile, hardware, engine or "
+            "concurrency. Use for general performance questions such as typical latency or "
+            "throughput for a model, hardware or profile. Latency metrics are per-run P99, P90, "
+            "median or mean values (no P95 exists); the statistics are across runs, not "
+            "request-level percentiles. Not for listing individual runs."
+        ),
+        annotations=READ_ONLY,
+        structured_output=True,
+    )
+    def summarize_benchmarks(request: BenchmarkSummaryRequest) -> dict[str, Any]:
+        return analytics.summarize_benchmarks(request)
 
     @server.tool(
         description=(

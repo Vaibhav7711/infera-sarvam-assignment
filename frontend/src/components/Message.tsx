@@ -1,9 +1,11 @@
-import { AlertCircle, FileSearch, Loader2, RotateCcw, ShieldAlert, Wrench } from "lucide-react";
+import { AlertCircle, Database, FileSearch, Info, Loader2, RotateCcw, ShieldAlert, Wrench } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ChatResponse, Evidence, ToolExecution } from "../api";
-import { AGENT_STATUS, REASONS, TOOL_LABELS, int, seconds } from "../format";
+import { AGENT_STATUS, REASONS, TOOL_LABELS, UNVERIFIED, int, seconds } from "../format";
+import { catalogIsSecondary, leadSentence, primaryEvidence } from "../selection";
 import { Turn } from "../store";
-import { EvidenceView, Funnel, StatusPill } from "./evidence";
+import { CatalogView, EvidenceView, Funnel, StatusPill } from "./evidence";
+import { Prose } from "./Prose";
 import { Logo } from "./Sidebar";
 import { Disclosure, Pill, RunId, cx } from "./ui";
 
@@ -18,17 +20,11 @@ const METADATA_LABELS: Record<string, string> = {
   matched_records: "Matching runs",
   returned_records: "Returned",
   total_runs: "Recorded runs",
+  summarized_records: "Runs summarized",
+  metric_unavailable_records: "Missing this metric",
+  group_count: "Groups",
   validated_runs: "Validated runs",
 };
-
-/** The latest result per tool is the decision; earlier calls in the turn remain in supporting evidence. */
-export function primaryEvidence(evidence: Evidence[]): Evidence[] {
-  const analytical = evidence.filter((e) => e.tool_name !== "get_catalog");
-  const pool = analytical.length ? analytical : evidence;
-  const latest = new Map<string, Evidence>();
-  for (const item of pool) latest.set(item.tool_name, item);
-  return pool.filter((item) => latest.get(item.tool_name) === item);
-}
 
 function runIds(item: Evidence): string[] {
   return item.rows.map((r) => r.run_id).filter((v): v is string => typeof v === "string");
@@ -198,38 +194,77 @@ function Callout({ tone, title, children, onRetry }: { tone: "error" | "warn"; t
   );
 }
 
+function Diagnostics({ response }: { response: ChatResponse }) {
+  const items = response.diagnostics ?? [];
+  return (
+    <Disclosure
+      title="Diagnostics"
+      icon={<Info className="size-4 text-zinc-500" aria-hidden />}
+      meta={response.status.replace(/_/g, " ")}
+    >
+      <dl className="space-y-1.5 text-sm">
+        <div className="flex gap-2">
+          <dt className="w-32 shrink-0 text-zinc-500">Status</dt>
+          <dd><code className="font-mono text-xs">{response.status}</code></dd>
+        </div>
+        {items.map((item, i) => (
+          <div key={i} className="flex gap-2">
+            <dt className="w-32 shrink-0 text-zinc-500">{item.kind.replace(/_/g, " ")}</dt>
+            <dd className="text-zinc-700">{item.detail || "—"}</dd>
+          </div>
+        ))}
+        <div className="flex gap-2">
+          <dt className="w-32 shrink-0 text-zinc-500">Request</dt>
+          <dd><code className="font-mono text-xs">{response.request_id}</code></dd>
+        </div>
+      </dl>
+    </Disclosure>
+  );
+}
+
 function ResponseBody({ response, onRetry }: { response: ChatResponse; onRetry?: () => void }) {
-  const ok = response.status === "success" || response.status === "grounding_fallback";
+  const fallback = response.status === "grounding_fallback";
+  const ok = response.status === "success" || fallback;
   const primary = primaryEvidence(response.evidence);
   const scripted = response.provider_mode === "scripted";
-  // When structured evidence exists, show only the model's safe explanation beside it.
-  const prose = response.evidence.length ? response.explanation : response.explanation ?? (ok ? response.answer : null);
+  // Model prose appears only as the separately filtered explanation; a fallback never shows model text.
+  const prose = response.evidence.length
+    ? response.explanation
+    : response.explanation ?? (ok && !fallback ? response.answer : null);
+  const catalogAside = ok && catalogIsSecondary(primary, prose);
+  const shown = catalogAside ? [] : primary;
+  const leads = ok ? shown.map(leadSentence).filter((text): text is string => Boolean(text)) : [];
+  const showDiagnostics = !ok || fallback || (response.diagnostics?.length ?? 0) > 0;
   return (
     <div className="space-y-4">
       {!ok && (
         <Callout
-          tone={response.status === "partial_failure" || response.status === "rate_limited" ? "warn" : "error"}
-          title={AGENT_STATUS[response.status] ?? "The request did not complete."}
+          tone={["partial_failure", "rate_limited", "provider_unreachable"].includes(response.status) ? "warn" : "error"}
+          title={AGENT_STATUS[response.status] ?? "I couldn't complete this answer. Please try again."}
           onRetry={onRetry}
         >
-          {response.status === "rate_limited"
-            ? response.answer.replace(/^The model provider is rate limiting requests\.\s*/, "")
-            : null}
+          {response.status === "rate_limited" ? /Retry in about \d+ seconds\./.exec(response.answer)?.[0] ?? null : null}
         </Callout>
       )}
-      {response.status === "grounding_fallback" && (
-        <Callout tone="warn" title="Model narrative withheld">
-          The model's text contained claims that the tool results did not support. Only the measured results are shown.
-        </Callout>
-      )}
-      {prose && (
-        <div className="max-w-3xl whitespace-pre-wrap text-[15px] leading-relaxed text-zinc-800">
-          {prose}
-          {scripted && <span className="ml-1 text-xs text-zinc-400">(fixed scenario text)</span>}
+      {fallback && !response.evidence.length && <p className="max-w-3xl text-[15px] leading-relaxed text-zinc-800">{UNVERIFIED}</p>}
+      {leads.length > 0 && (
+        <div className="max-w-3xl space-y-1 text-[15px] font-medium leading-relaxed text-zinc-900">
+          {leads.map((text) => (
+            <p key={text}>{text}</p>
+          ))}
         </div>
       )}
+      {prose && (
+        <div>
+          <Prose text={prose} />
+          {scripted && <span className="text-xs text-zinc-400">Fixed scenario text</span>}
+        </div>
+      )}
+      {fallback && response.evidence.length > 0 && (
+        <p className="text-xs text-zinc-500">Showing results verified against the benchmark data.</p>
+      )}
       {ok ? (
-        primary.map((item) => <EvidenceView key={item.tool_call_id} item={item} />)
+        shown.map((item) => <EvidenceView key={item.tool_call_id} item={item} />)
       ) : (
         primary.length > 0 && (
           // Tool results from a turn that did not complete were never committed to the analysis.
@@ -245,13 +280,23 @@ function ResponseBody({ response, onRetry }: { response: ChatResponse; onRetry?:
           </section>
         )
       )}
-      {(response.evidence.length > 0 || response.tool_executions.length > 0) && (
+      {(response.evidence.length > 0 || response.tool_executions.length > 0 || showDiagnostics) && (
         <div className="space-y-2 pt-1">
+          {catalogAside && (
+            <Disclosure
+              title="Dataset catalog consulted"
+              icon={<Database className="size-4 text-zinc-500" aria-hidden />}
+              meta={`${int(primary[0]!.metadata.total_runs)} runs · ${primary[0]!.catalog?.profile?.length ?? 0} profiles`}
+            >
+              <CatalogView item={primary[primary.length - 1]!} />
+            </Disclosure>
+          )}
           {response.evidence.length > 0 && <SupportingEvidence evidence={response.evidence} />}
           <ToolDetails tools={response.tool_executions} requestId={response.request_id} />
+          {showDiagnostics && <Diagnostics response={response} />}
         </div>
       )}
-      {ok && primary.some((e) => e.tool_name !== "get_catalog" && (e.status === "success" || e.status === "partial_coverage")) && (
+      {ok && shown.some((e) => e.tool_name !== "get_catalog" && (e.status === "success" || e.status === "partial_coverage")) && (
         <p className="text-xs text-zinc-500">
           Recorded benchmark measurements and stated cost estimates, not guaranteed production capacity.
         </p>
@@ -282,7 +327,7 @@ export function TurnView({
           <p className="whitespace-pre-wrap">{turn.question}</p>
         </div>
       </div>
-      <div className="flex gap-3">
+      <div id={`answer-${turn.id}`} className="flex gap-3">
         <div aria-hidden className="mt-0.5 shrink-0">
           <Logo compact />
         </div>

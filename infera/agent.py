@@ -13,9 +13,9 @@ from .mcp_gateway import MCPGateway, ToolArgumentError
 from .conversation import AgentSession
 from .evidence import (combine_explanation, evidence_from_observations, render_authoritative,
                        safe_explanation)
-from .grounding import grounded_fallback, unsupported_claims
+from .grounding import grounded_fallback, supported_counts, unsupported_claims
 from .observation import compact_observation
-from .openai_compatible import ProviderRateLimited
+from .openai_compatible import ProviderRateLimited, ProviderUnreachable
 
 
 SYSTEM = """You assist ML platform engineers using measured AgentPerfBench trace-replay data.
@@ -28,12 +28,27 @@ For recommendations choose operation='new' for an independent analysis or 'revis
 follow-up. On revise, omitted fields inherit existing constraints; use remove for explicit
 deletion. User price overrides are application controlled and unavailable in model arguments.
 Budget limits are distinct from supplier rates. You may answer greetings or ask clarification without a tool.
+Choose tools by the decision asked: general performance questions (typical or range of latency or
+throughput, comparisons across profiles, hardware, engines or concurrency) -> summarize_benchmarks;
+individual run lookups or top-N run lists -> query_benchmarks; constrained deployment decisions ->
+recommend_deployment; cost of a known run -> estimate_deployment_cost. Never answer a general
+latency question with an arbitrary list of runs. The dataset records per-run P99, P90, median and
+mean latencies but no P95; say so and offer the closest recorded statistic. Lead your final answer
+with one or two plain sentences that answer the question; tables are rendered from tool results.
 Use get_catalog for dataset coverage or run counts by workload profile. Before asking a clarification
 about models, hardware or profiles, mention only values the catalog returned; never invent identifiers.
 When the user changes constraints of the active analysis, call recommend_deployment with
 operation='revise'; an infeasible result is a valid answer, not a reason to switch tools.
 Do not reveal private reasoning.
 """
+
+
+def failure_types(exc: BaseException) -> str:
+    """Leaf exception classes (and HTTP status when present), never messages."""
+    if isinstance(exc, BaseExceptionGroup):
+        return "/".join(dict.fromkeys(failure_types(item) for item in exc.exceptions))
+    status = getattr(exc, "status_code", None)
+    return type(exc).__name__ + (f"({status})" if isinstance(status, int) else "")
 
 
 @dataclass
@@ -90,9 +105,9 @@ class Agent:
                 event("failure", error_category="overall_timeout")
                 result = AgentResult("timeout", "The request exceeded its time limit.", request_id)
             else:
-                category = "mcp_connection" if not any(item["category"] == "model" for item in events) else "provider_failure"
-                event("failure", error_category=category,
-                      error_type=type(exc).__name__)
+                discovered = any(item["category"] in {"discovery", "model"} for item in events)
+                event("failure", error_category="provider_failure" if discovered else "mcp_connection",
+                      error_type=failure_types(exc))
                 result = AgentResult("error", f"Agent request failed: {type(exc).__name__}", request_id)
         event("complete", total_execution_ms=round((time.monotonic() - start) * 1000, 1),
               result_status=result.status, provider_mode=getattr(self.provider, "mode", "test"))
@@ -108,6 +123,7 @@ class Agent:
         draft = session.stage()
         async with MCPGateway(self.mcp_url, timeout=self.tool_timeout) as gateway:
             tools = [definition.provider_tool() for definition in gateway.tools.values()]
+            event("discovery", tool_count=len(tools))
             messages: list[dict] = [{"role": "system", "content": SYSTEM},
                                     *([{"role": "system", "content": session.context()}] if session.context() else []),
                                     *session.history[-12:], {"role": "user", "content": question}]
@@ -127,6 +143,11 @@ class Agent:
                     event("failure", iteration, error_category="provider_timeout",
                           provider_latency_ms=round((time.monotonic() - began) * 1000, 1))
                     return AgentResult("timeout", "The model provider timed out.", request_id)
+                except ProviderUnreachable as exc:
+                    event("failure", iteration, error_category="provider_unreachable", error_type=str(exc),
+                          provider_latency_ms=round((time.monotonic() - began) * 1000, 1))
+                    return AgentResult("provider_unreachable", "The model provider could not be reached. "
+                                       "No analysis state was changed; check connectivity and retry.", request_id)
                 except ProviderRateLimited as exc:
                     wait = f" Retry in about {round(exc.retry_after)} seconds." if exc.retry_after else " Retry shortly."
                     event("failure", iteration, error_category="rate_limited",
@@ -162,7 +183,7 @@ class Agent:
                         event("failure", iteration, error_category="empty_completion")
                         return AgentResult("empty_completion", "The model returned an empty answer.", request_id)
                     answer = reply.content.strip()
-                    unsupported = unsupported_claims(answer, question, observations)
+                    unsupported = unsupported_claims(answer, question, observations, draft.constraints)
                     if unsupported:
                         event("grounding_check", iteration, error_category="unsupported_claim",
                               unsupported_claims=unsupported)
@@ -182,8 +203,9 @@ class Agent:
                         session.history = session.history[-12:]
                         return AgentResult("grounding_fallback", fallback, request_id)
                     authoritative = render_authoritative(evidence_from_observations(observations))
-                    explanation = safe_explanation(authoritative, answer)
-                    answer = combine_explanation(authoritative, answer)
+                    supported = supported_counts(question, observations, draft.constraints)
+                    explanation = safe_explanation(authoritative, answer, supported)
+                    answer = combine_explanation(authoritative, answer, supported)
                     session.commit(draft)
                     session.history.extend([{"role": "user", "content": question},
                                             {"role": "assistant", "content": answer}])

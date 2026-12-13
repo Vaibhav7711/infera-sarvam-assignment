@@ -22,6 +22,20 @@ export function seconds(msValue: number): string {
   return msValue < 1000 ? `${Math.round(msValue)} ms` : `${(msValue / 1000).toFixed(1)} s`;
 }
 
+const METRIC_LABELS: Record<string, string> = {
+  request_throughput: "Request throughput",
+  output_token_throughput: "Output token throughput",
+};
+
+export function metricLabel(metric: string): string {
+  if (METRIC_LABELS[metric]) return METRIC_LABELS[metric]!;
+  const [stat, name] = metric.split("_");
+  const statLabel = { p99: "P99", p90: "P90", median: "Median", mean: "Mean" }[stat ?? ""] ?? stat;
+  const nameLabel = { ttft: "TTFT", tpot: "TPOT", itl: "ITL", e2el: "end-to-end latency" }[name ?? ""] ?? name;
+  return `${statLabel} ${nameLabel}`;
+}
+
+
 const METRIC_NAMES: Record<string, string> = {
   request_throughput: "throughput",
   p99_ttft_ms: "P99 TTFT",
@@ -53,6 +67,8 @@ export function constraintChips(constraints: Record<string, unknown>): string[] 
     chips.push(`Sorted by ${METRIC_NAMES[c.sort_by] ?? c.sort_by} ${c.descending === false ? "ascending" : "descending"}`);
   }
   if (c.quality_mode && c.quality_mode !== "validated") chips.push(`Quality mode ${c.quality_mode}`);
+  if (typeof c.metric === "string") chips.push(`Metric: ${metricLabel(c.metric)}`);
+  if (typeof c.group_by === "string") chips.push(`Grouped by ${c.group_by}`);
   push(c.run_id, `Run ${c.run_id}`);
   push(c.operating_hours_per_month, `${c.operating_hours_per_month} h/month`);
   if (typeof c.utilization === "number") chips.push(`${Math.round(c.utilization * 100)}% utilization`);
@@ -84,28 +100,35 @@ export const REASONS: Record<string, string> = {
   request_throughput_unavailable: "The run has no positive request throughput, so unit cost is undefined.",
   no_measured_runs_match_filters: "No measured run matches these filters.",
   matching_runs_fail_quality_policy: "Matching runs exist but all fail the quality policy.",
+  matching_runs_lack_valid_metric: "Matching runs exist, but none has a valid value for this metric.",
 };
 
+// Customer-facing wording; technical details live in the expandable diagnostics panel.
+const INCOMPLETE = "I couldn't complete this answer. Please try again or rephrase the question.";
 export const AGENT_STATUS: Record<string, string> = {
-  grounding_fallback: "The model's narrative was withheld because it was not supported by tool results.",
-  partial_failure: "An analytical tool failed before the decision completed. The previous analysis remains active.",
-  timeout: "The request exceeded its time limit.",
-  error: "The request could not be completed.",
-  rate_limited: "The model provider is rate limiting requests.",
-  truncated_generation: "The model response was truncated.",
-  empty_completion: "The model returned an empty answer.",
-  repeated_call: "The model repeated an identical tool call and was stopped.",
-  tool_budget_exhausted: "The tool-call limit for one turn was reached.",
-  iteration_exhausted: "The model did not finish within the step limit.",
-  incomplete_tool_calls: "The model did not finish its tool call.",
-  unexpected_termination: "The model stopped unexpectedly.",
+  partial_failure: "Part of the analysis couldn't be completed, so your previous analysis is unchanged. Please try again.",
+  timeout: "This took too long to answer. Please try again.",
+  error: "Something went wrong while answering. Please try again.",
+  rate_limited: "The model service is busy right now.",
+  provider_unreachable: "The model service couldn't be reached. Your analysis is unchanged; please try again.",
+  truncated_generation: INCOMPLETE,
+  empty_completion: INCOMPLETE,
+  repeated_call: INCOMPLETE,
+  tool_budget_exhausted: INCOMPLETE,
+  iteration_exhausted: INCOMPLETE,
+  incomplete_tool_calls: INCOMPLETE,
+  unexpected_termination: INCOMPLETE,
 };
+
+export const UNVERIFIED =
+  "I couldn't verify an answer from the benchmark data. Try naming a model, workload profile, hardware or run ID.";
 
 export const TOOL_LABELS: Record<string, string> = {
   recommend_deployment: "Recommendation",
   query_benchmarks: "Benchmark lookup",
   estimate_deployment_cost: "Cost estimate",
   get_catalog: "Dataset catalog",
+  summarize_benchmarks: "Performance summary",
 };
 
 export function priceSource(source: unknown, scope: unknown): string {

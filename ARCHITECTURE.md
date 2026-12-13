@@ -1,4 +1,4 @@
-# Infera architecture — Phase 4
+# Infera architecture — Phase 4.1
 
 ## User and decision
 
@@ -16,8 +16,25 @@ zero token/TTFT or TPOT, and approximate weight-memory flagged runs. Missing
 ITL excludes a run only when ITL is required. Inferred completion and memory
 flags are warnings, not proof of failed execution or impossible hardware.
 
-Four deterministic tools expose catalog, bounded benchmark retrieval,
-constrained recommendation and cost estimation. They use parameterized queries
+Five deterministic tools expose catalog, performance summary, bounded
+benchmark retrieval, constrained recommendation and cost estimation.
+
+`summarize_benchmarks` answers general performance questions. It reports
+count, minimum, median and maximum of one run-level metric, computed in DuckDB
+over all matching runs before group pagination. It accepts validated filters
+and optional grouping by workload profile, hardware, engine or concurrency.
+Latency metrics are per-run P99, P90, median or mean values; the dataset has
+no P95. Statistics across runs are labelled as such and never presented as
+request-level percentiles. Values that are zero or missing mean "not
+measured", so they are excluded and counted. Tool descriptions and the system
+prompt describe when each tool fits:
+- general performance questions → `summarize_benchmarks`;
+- run lookups → `query_benchmarks`;
+- constrained decisions → `recommend_deployment`;
+- cost → `estimate_deployment_cost`.
+
+Selection stays with the model through dynamic MCP discovery; there is no
+keyword routing. They use parameterized queries
 and structured `status`, `data`, `metadata`, `assumptions`, and `warnings`.
 Domain outcomes such as `infeasible`, `insufficient_evidence` and
 `missing_data` remain distinct from protocol failures.
@@ -63,7 +80,10 @@ development provider: `https://api.groq.com/openai/v1`, model
 `include_reasoning=false` so private reasoning is never requested. A 429 is
 waited out only when the provider's `retry-after` fits within the existing
 per-call deadline (5 s for Sarvam, 20 s for Groq); otherwise the turn ends as
-`rate_limited` without committing state. A Groq `tool_use_failed` 400 is
+`rate_limited` without committing state. Connections use a 10 s connect
+timeout. A timeout or connection error is retried once, and a second failure
+ends the turn as `provider_unreachable`, also without committing state. A Groq
+`tool_use_failed` 400 is
 retried once. Model-facing schemas omit non-semantic JSON Schema `title`
 keywords to save prompt tokens; validation still uses the original MCP schemas.
 
@@ -112,11 +132,23 @@ categorical lists; domain outcomes such as `invalid_input` carry `details`
 instead of rows. The backend
 deterministically renders measured metrics, selected rank, cost calculations,
 price source and quality warnings from these structures. Model text may add a
-nonnumeric explanation, returned separately as `AgentResult.explanation`;
-model-authored numbers, hardware claims and rankings are omitted from the
-displayed answer and the explanation is `None`. This prevents a measurement from one
+explanation, returned separately as `AgentResult.explanation`. The filter works
+sentence by sentence: sentences with standalone numbers, money, percentages or
+ranking words are dropped, and so are markdown tables. Digits inside
+identifiers (Llama-3.1-8B, H100, P95) do not count as claims, so a caveat such
+as "P95 is not recorded" survives. The explanation is `None` only when nothing
+is left. Model-authored numbers and rankings therefore never appear beside the
+evidence cards. This prevents a measurement from one
 hardware configuration being attributed to another. Bounded correction and
-grounded fallback still handle unsupported claims. Full tool results remain
+grounded fallback still handle unsupported claims. The grounding check accepts
+some numbers that do not appear in the current question, but only next to
+constraint wording ("under", "at least", "previously", ≤, ≥):
+- limits from this turn's validated tool arguments;
+- limits from the session's committed constraints;
+- tool-computed constraint margins.
+
+A follow-up can therefore restate "≥ 5 req/s" or "previously 200 ms" without
+triggering a fallback, while invented measurements are still rejected. Full tool results remain
 separate from model observations, which are compact valid JSON.
 
 The custom loop allows six model iterations and ten tool calls per turn by
@@ -176,7 +208,25 @@ a ranked comparison table; applied-constraint chips; a cost breakdown with
 operating hours, utilization and price provenance; a per-profile coverage table;
 outcome cards for infeasible, insufficient, missing and invalid results; quality
 and incomplete-pricing warnings; and expandable supporting evidence and tool
-execution panels. Model prose appears only as the separate `explanation`. The
+execution panels. Model prose appears only as the separate `explanation`, rendered by
+`react-markdown` with raw HTML disabled.
+
+Each answer opens with deterministic lead sentences built from the evidence,
+such as "P99 TTFT for Llama-3.1-8B on H100 across 101 validated runs …". Then
+come the preserved explanation and the cards, and the view scrolls to the
+start of each new answer. Every distinct successful analytical result is
+shown, so two cost estimates stay side by side. An identical repeated request
+keeps its latest result. A failure followed by a success of the same tool is
+treated as a retry and shown only in supporting evidence. A catalog lookup
+behind a clarification question becomes a collapsed "Dataset catalog
+consulted" panel.
+
+Grounding fallbacks and failures use short customer-facing wording. The
+`diagnostics` field carries the grounding claim labels, failure categories and
+exception classes for an expandable Diagnostics panel. Without analytical
+evidence, factual sentences may cite only numbers from the question, applied
+limits or catalog counts, and currency amounts must match a tool-computed
+cost. Questions back to the user remain allowed. The
 client keeps genuine transcripts in browser storage; when the server session has
 expired it keeps the transcript, marks the context loss, and starts a fresh
 session on the next question. Scripted mode replaces free text with scenario
@@ -194,7 +244,8 @@ source copying to preserve build cache.
 
 ## Verification and remaining scope
 
-On 2026-12-13 the offline suite passed **81 tests** with `uv run pytest -q`.
+On 2026-12-13 the offline suite passed **93 tests** with `uv run pytest -q`.
+The frontend passed 6 vitest tests of result selection and lead sentences.
 It covers everything below without model credits:
 - the real MCP server over Streamable HTTP, DuckDB, discovery and strict
   validation;
@@ -216,6 +267,18 @@ Phase 4 tests add:
 - the browser evidence allow-list;
 - rejected first requests not consuming session capacity;
 - `/api/info`, static client serving, and model-facing schemas without titles.
+
+Phase 4.1 tests add:
+- the summary statistics against known data (101 runs, 10 profiles, 28.22 /
+  180.31 / 22,616.30 ms), invariant under group pagination;
+- the P95 → "ok" conversation;
+- the invented "$9,999" monthly cost never being shown;
+- clarification preservation, and supported counts and limitations surviving
+  the explanation filter;
+- Unicode-hyphen identifiers and dropped code blocks in explanations;
+- constraint-aware grounding on follow-ups;
+- `provider_unreachable` turns that change no state;
+- diagnostics carrying labels, not model text.
 
 The frontend passes `tsc --noEmit` and a production Vite build. On Apple
 Silicon ARM64, the multi-stage Compose build started both services healthy.
@@ -262,8 +325,26 @@ Observed limitations:
   or profile names that are not in the catalog. Some final answers contained
   unsupported numeric claims, which the grounding check corrected or replaced
   with the deterministic fallback.
-- **One unexplained failure.** A single turn ended `provider_failure`. The
-  exception class was not logged at the time and is now.
+- **Network failures.** The `provider_failure` errors were `APITimeoutError`
+  connect timeouts. During those windows, TCP connections to Groq's Cloudflare
+  addresses took 3–5 s or timed out, from the host as well as the container.
+  Such turns now end `provider_unreachable`, with a 10 s connect budget and
+  one retry.
+
+Phase 4.1 browser verification:
+- **UI harness** (real MCP and DuckDB, fixed model replies):
+  - the P95 → "ok" conversation rendered exactly 101 runs, 10 profiles and
+    28.22 / 180.31 / 22,616.30 ms;
+  - two cost estimates rendered side by side;
+  - a mixed-model lookup gained a Model column;
+  - the invented $9,999 was never shown;
+  - an unknown model kept its explanation and collapsed the catalog;
+  - the partially priced heading appeared;
+  - each new answer started 16 px from the top of the view.
+- **Scripted flow:** passed again on the rebuilt containers.
+- **Live Groq:** the exact conversation could not run because both
+  development keys had reached the 200K tokens-per-day limit, which refills
+  continuously at about 139 tokens per minute.
 
 Typical model-call latency was 1–4 s; turns that waited out a 429 took 15–30 s.
 

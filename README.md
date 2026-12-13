@@ -45,8 +45,8 @@ INFERA_PROVIDER=scripted docker compose up --build  # offline, no key
 ```
 
 The client labels the active provider in the header and sidebar. **Scripted
-Demo Mode** disables free text and offers four buttons: recommend, tighten TTFT,
-estimate monthly cost and coverage by profile. Each sends fixed tool calls
+Demo Mode** disables free text and offers five buttons: recommend, tighten TTFT,
+estimate monthly cost, P99 TTFT summary and coverage by profile. Each sends fixed tool calls
 through real MCP discovery and execution. The results are real DuckDB output;
 nothing interprets your wording. Follow-up buttons stay locked until the
 session has a committed analysis.
@@ -84,10 +84,14 @@ phrase things differently, but the cards and tables come from tool evidence.
    validated. All seven osworld, swebench and terminalbench profiles have 0
    validated runs.
 
-4. **The data can't answer:** *What is the P95 TTFT for Llama-3.1-8B on
-   chat-medium with an H100?*
-   The dataset records only P99 latencies. Expect Infera to say P95 is not
-   available and offer P99 instead. It must not invent a number.
+4. **The data can't answer:** *What is the P95 TTFT for Llama-3.1-8B on H100?*
+   The dataset records per-run P99, P90, median and mean latencies, but no
+   P95. Expect Infera to say P95 is not recorded and offer the P99 summary
+   instead, without inventing a number. If you reply *ok*, expect
+   `summarize_benchmarks` over all matching validated runs: 101 runs across 10
+   workload profiles. Minimum 28.22 ms, median 180.31 ms, maximum
+   22,616.30 ms, broken down by profile. These are statistics across
+   run-level P99 values, not request-level percentiles.
 
 ## Run the tests
 
@@ -96,7 +100,7 @@ uv sync --group dev
 uv run pytest -q
 ```
 
-The 81-test offline suite needs no model credits. It runs the real MCP server
+The 93-test offline suite needs no model credits. It runs the real MCP server
 over Streamable HTTP against DuckDB. **The rule on a small, known input** is
 `tests/test_analytics.py::test_small_fixture_rule_changes_when_latency_limit_changes`:
 a four-run fixture whose recommendation changes when the latency limit crosses
@@ -107,12 +111,15 @@ Other checks against known data:
 - catalog profile counts (`tests/test_phase4.py`);
 - the browser evidence allow-list;
 - session capacity, rate-limit handling and the Groq request shape, checked
-  with a mock transport.
+  with a mock transport;
+- the P99 TTFT summary and the P95 → "ok" conversation (`tests/test_phase41.py`);
+- an invented "$9,999" monthly cost that is never shown.
 
-Frontend type checks and production build:
+Frontend unit tests (6 vitest tests of result selection and lead sentences),
+type checks and production build:
 
 ```sh
-cd frontend && npm ci && npm run build
+cd frontend && npm ci && npm test && npm run build
 ```
 
 ## Check an answer against the data
@@ -151,10 +158,11 @@ either command to check a modified question.
 | Response field | Contents |
 | --- | --- |
 | `answer` | Deterministic text summary |
-| `explanation` | The model's prose. `null` when it contained numbers or selection claims that structured evidence already covers. |
+| `explanation` | The model's prose, filtered sentence by sentence. Measurements, prices and rankings are dropped; limitations, clarifications and supported counts are kept. `null` when nothing remains. |
 | `evidence` | Allow-listed measured fields, metadata, warnings and assumptions per tool result |
 | `tool_executions` | Tool name, status, latency and call ID |
 | `active_analysis` | Committed constraints and selected run IDs |
+| `diagnostics` | Fixed labels for grounding checks, failures and retries, shown in an expandable panel |
 | `status`, `request_id`, `provider_mode`, `session_id` | Turn status and identifiers |
 
 Other endpoints:

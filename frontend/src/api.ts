@@ -1,6 +1,11 @@
 // Types mirror the FastAPI contract in infera/chat_api.py. Evidence is authoritative for numbers.
 
-export type ToolName = "recommend_deployment" | "query_benchmarks" | "estimate_deployment_cost" | "get_catalog";
+export type ToolName =
+  | "recommend_deployment"
+  | "query_benchmarks"
+  | "estimate_deployment_cost"
+  | "get_catalog"
+  | "summarize_benchmarks";
 
 export interface RunRow {
   run_id: string;
@@ -49,6 +54,25 @@ export interface CoverageRow {
   validated_runs: number;
 }
 
+export interface SummaryStats {
+  count: number;
+  min: number;
+  median: number;
+  max: number;
+}
+
+export interface SummaryInfo {
+  metric: string;
+  unit: string;
+  statistic: string;
+  group_by: string | null;
+  overall: SummaryStats & { models: number; profiles: number; hardware: number; engines: number };
+}
+
+export interface GroupRow extends SummaryStats {
+  group: string | number;
+}
+
 export interface Evidence {
   tool_call_id: string;
   tool_name: ToolName;
@@ -59,6 +83,7 @@ export interface Evidence {
   warnings: string[];
   assumptions: string[];
   catalog?: Record<string, (string | number)[]>;
+  summary?: SummaryInfo;
   details?: Record<string, unknown>;
 }
 
@@ -86,6 +111,7 @@ export interface ChatResponse {
   evidence: Evidence[];
   tool_executions: ToolExecution[];
   active_analysis: ActiveAnalysis | null;
+  diagnostics?: { kind: string; detail: string }[];
 }
 
 export interface Scenario {

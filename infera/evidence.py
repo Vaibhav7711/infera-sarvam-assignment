@@ -5,12 +5,24 @@ from __future__ import annotations
 import re
 
 
-ANALYTICAL = {"recommend_deployment", "query_benchmarks", "estimate_deployment_cost"}
+ANALYTICAL = {"recommend_deployment", "query_benchmarks", "estimate_deployment_cost", "summarize_benchmarks"}
 EVIDENCE_TOOLS = ANALYTICAL | {"get_catalog"}
 CATALOG_LISTS = ("model", "hardware", "engine", "profile", "concurrency")
 NUMERICAL_OR_SELECTION = re.compile(
     r"\d|\$|\b(?:A100|H100|GPU|winner|recommend|cheapest|fastest|rps|latency|throughput)\b", re.I
 )
+# Sentence-level claims that structured evidence already states: standalone numbers, money,
+# percentages and rankings. Digits inside identifiers (Llama-3.1-8B, H100, P95) are not claims.
+# Models such as gpt-oss write identifiers with Unicode hyphens (U+2010-U+2015, e.g. Llama‑3.1‑8B).
+HYPHENS = "\\-\u2010-\u2015"
+STANDALONE_NUMBER = re.compile(rf"[$€£%]|(?<![\w.{HYPHENS}])\d[\d,]*(?:\.\d+)?(?![\w{HYPHENS}])")
+RANKING = re.compile(r"\b(?:winners?|recommend\w*|cheapest|fastest|slowest|best|worst|lowest|highest|"
+                     r"top|optimal|ideal|rank\w*)\b", re.I)
+MEASUREMENT = re.compile(
+    r"[$€£%]|\d[\d,]*(?:\.\d+)?\s*(?:ms\b|milliseconds?|s\b|sec\b|seconds?|rps\b|req/s|"
+    r"requests?\s*(?:/|per)|tokens?\s*(?:/|per)|usd\b|gpus?\b)", re.I)
+LIST_MARKER = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])\s+")
+SENTENCE = re.compile(r"(?<=[.!?])\s+")
 
 
 def evidence_from_observations(observations: list[dict]) -> list[dict]:
@@ -36,6 +48,10 @@ def evidence_from_observations(observations: list[dict]) -> list[dict]:
                 evidence["catalog"] = {name: list(data.get(name, [])) for name in (*CATALOG_LISTS, "metrics")}
             elif not usable and isinstance(data, dict):
                 evidence["details"] = data
+        elif item["tool_name"] == "summarize_benchmarks" and usable and isinstance(data, dict):
+            # Rows are the per-group statistics; the overall summary covers every matching run.
+            evidence["rows"] = list(data.get("groups", []))
+            evidence["summary"] = {key: data.get(key) for key in ("metric", "unit", "statistic", "group_by", "overall")}
         elif usable:
             evidence["rows"] = data if isinstance(data, list) else [data] if isinstance(data, dict) else []
         elif isinstance(data, dict):
@@ -114,6 +130,20 @@ def render_authoritative(evidence: list[dict]) -> str:
                 f"source {row.get('price_source') or 'missing'} "
                 f"({row.get('price_scope') or 'unknown'} rate)."
             )
+        elif tool == "summarize_benchmarks":
+            summary = item.get("summary") or {}
+            overall, unit = summary.get("overall") or {}, summary.get("unit", "")
+            scope = ", ".join(f"{key} {value}" for key, value in item["applied_constraints"].items()
+                              if key in {"model", "profile", "hardware", "engine", "concurrency"} and value is not None)
+            parts.append(
+                f"Summary of run-level {summary.get('metric')} across {overall.get('count', 0):,} measured runs"
+                + (f" ({scope})" if scope else "")
+                + f" in {overall.get('profiles', 0)} workload profiles: minimum {_number(overall.get('min'), unit)}, "
+                f"median {_number(overall.get('median'), unit)}, maximum {_number(overall.get('max'), unit)}.")
+            for row in item["rows"][:10]:
+                parts.append(f"- {summary.get('group_by')} {row['group']}: {row['count']} runs, "
+                             f"min {_number(row.get('min'), unit)}, median {_number(row.get('median'), unit)}, "
+                             f"max {_number(row.get('max'), unit)}")
         elif tool == "query_benchmarks":
             parts.append(f"Measured benchmark query: {status.replace('_', ' ')}.")
             for row in item["rows"][:5]:
@@ -135,19 +165,51 @@ def render_authoritative(evidence: list[dict]) -> str:
     return "\n".join(parts)
 
 
-def safe_explanation(authoritative: str, model_text: str) -> str | None:
-    """Model prose a client may show beside structured evidence, or None when withheld."""
-    if not authoritative:
-        return model_text
-    if NUMERICAL_OR_SELECTION.search(model_text):
-        return None
-    return model_text
+def _claims(sentence: str, supported: set[float] | None = None) -> bool:
+    """True when a sentence states a measurement, price, ranking or an unsupported count."""
+    body = LIST_MARKER.sub("", sentence)
+    if MEASUREMENT.search(body) or RANKING.search(body):
+        return True
+    for match in STANDALONE_NUMBER.finditer(body):
+        token = match.group(0)
+        if token[0].isdigit() and float(token.replace(",", "")) not in (supported or set()):
+            return True
+    return False
 
 
-def combine_explanation(authoritative: str, model_text: str) -> str:
+def safe_explanation(authoritative: str, model_text: str,
+                     supported: set[float] | None = None) -> str | None:
+    """Model prose a client may show beside structured evidence, or None when nothing is left.
+
+    Sentences restating measurements, prices or rankings are dropped because the evidence
+    renders them deterministically. Dataset limitations ("P95 is not recorded; P99 is"),
+    clarifications and counts the evidence supports ("17 workload profiles") survive."""
     if not authoritative:
         return model_text
-    explanation = safe_explanation(authoritative, model_text)
+    kept: list[str] = []
+    in_code = False
+    for line in model_text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_code = not in_code  # code blocks echo raw tool output; drop them whole
+            continue
+        if in_code or line.lstrip().startswith("|"):
+            continue  # markdown tables duplicate the evidence cards
+        marker = LIST_MARKER.match(line)
+        prefix = marker.group(0) if marker else ""
+        parts = [part for part in SENTENCE.split(line[len(prefix):])
+                 if part.strip() and not _claims(part, supported)]
+        if parts:
+            kept.append(prefix + " ".join(parts))
+        elif not line.strip() and kept and kept[-1]:
+            kept.append("")
+    text = "\n".join(kept).strip()
+    return text or None
+
+
+def combine_explanation(authoritative: str, model_text: str, supported: set[float] | None = None) -> str:
+    if not authoritative:
+        return model_text
+    explanation = safe_explanation(authoritative, model_text, supported)
     if explanation is None:
         return authoritative
     return authoritative + "\n\nExplanation: " + explanation

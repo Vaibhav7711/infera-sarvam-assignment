@@ -139,7 +139,8 @@ def test_catalog_group_summary_matches_known_profile_counts(mcp_url):
     assert sum(raw for raw, _ in coverage.values()) == catalog["metadata"]["total_runs"] == 2932
     assert sum(valid for _, valid in coverage.values()) == catalog["metadata"]["validated_runs"] == 2060
     assert "- chat-medium: 377 / 335" in result.answer
-    assert result.explanation is None
+    # 17 is a count the catalog evidence supports, so the explanation is preserved.
+    assert result.explanation == "There are 17 workload profiles."
 
 
 class ApiProvider:
@@ -259,7 +260,7 @@ def test_info_and_compiled_frontend_are_served(mcp_url, tmp_path):
             assert info["provider"] == {"mode": "scripted", "label": "Scripted demo", "model": None,
                                         "configured": True, "natural_language": False}
             assert [item["name"] for item in info["scenarios"]] == [
-                "cheapest_single_gpu", "revise_ttft", "cost", "catalog"]
+                "cheapest_single_gpu", "revise_ttft", "cost", "summary", "catalog"]
             assert info["dataset"]["total_runs"] == 2932 and info["dataset"]["profiles"] == 17
             page = await client.get("/")
             assert page.status_code == 200 and "<title>Infera</title>" in page.text
@@ -289,3 +290,70 @@ def test_single_empty_completion_is_retried_once(mcp_url):
     ]), mcp_url)
     assert result.status == "success"
     assert [e["category"] for e in result.events].count("empty_completion_retry") == 1
+
+
+def test_follow_up_may_restate_applied_limits_but_not_invent_measurements():
+    from infera.grounding import unsupported_claims
+    observations = [{"tool_name": "recommend_deployment", "arguments": {"request": {
+        "model": "Llama-3.1-8B", "profile": "chat-medium", "min_request_throughput": 5, "max_p99_ttft_ms": 150}},
+        "result": {"status": "success", "data": [{
+            "run_id": "23f0b13a6567", "request_throughput": 10.45, "p99_ttft_ms": 120.25,
+            "constraint_margins": {"request_throughput_above_min": 5.45, "p99_ttft_ms_below_max": 29.75}}]}}]
+    question = "Tighten the TTFT limit to 150 ms and keep everything else."
+    restated = ("Run 23f0b13a6567 keeps at least 5 rps and P99 TTFT 120 ms, "
+                "29.75 ms under the TTFT limit (previously 200 ms).")
+    assert unsupported_claims(restated, question, observations, {"max_p99_ttft_ms": 200}) == []
+    invented = "Run 23f0b13a6567 reaches 40 rps with P99 TTFT 95 ms."
+    assert set(unsupported_claims(invented, question, observations)) == {
+        "Unsupported rps measurement claim", "Unsupported ms measurement claim"}
+    # A committed limit is accepted only beside constraint wording, not as a measurement.
+    assert unsupported_claims("P99 TTFT was 200 ms.", question, observations, {"max_p99_ttft_ms": 200})
+
+
+def test_failure_types_unwrap_exception_groups():
+    from infera.agent import failure_types
+
+    class Status(Exception):
+        status_code = 400
+
+    assert failure_types(ExceptionGroup("x", [Status(), ValueError()])) == "Status(400)/ValueError"
+
+
+def test_explanation_keeps_caveats_with_identifiers_but_drops_numeric_and_ranking_sentences():
+    from infera.evidence import safe_explanation
+    text = ("P95 TTFT is not recorded for Llama-3.1-8B on H100; the dataset only has P99 metrics.\n"
+            "The fastest option is run 23f0b13a6567 at 120 ms.\n"
+            "| Hardware | P99 TTFT |\n| H100 | 120 ms |\n"
+            "1. Validate under your own traffic before committing.")
+    kept = safe_explanation("authoritative", text)
+    assert kept == ("P95 TTFT is not recorded for Llama-3.1-8B on H100; the dataset only has P99 metrics.\n"
+                    "1. Validate under your own traffic before committing.")
+    assert safe_explanation("authoritative", "Llama-4-Scout is not in the catalog. It costs $4.89/hour.") == \
+        "Llama-4-Scout is not in the catalog."
+    assert safe_explanation("authoritative", "Pick the cheapest at 5 rps.") is None
+    assert safe_explanation("", "Which model? 1. Llama-3.1-8B") == "Which model? 1. Llama-3.1-8B"
+
+
+def test_unreachable_provider_is_a_distinct_status_without_state_change(mcp_url):
+    from infera.openai_compatible import ProviderUnreachable
+
+    def handler(request):
+        raise httpx.ConnectTimeout("slow network", request=request)
+
+    with pytest.raises(ProviderUnreachable):
+        complete(groq_with(handler))
+
+    session = AgentSession()
+    result = run(ScriptedProvider([ProviderUnreachable("APITimeoutError")]), mcp_url, session=session)
+    assert result.status == "provider_unreachable" and session.active_constraints is None
+    assert any(e.get("error_category") == "provider_unreachable" for e in result.events)
+
+
+def test_explanation_handles_unicode_hyphens_and_drops_code_blocks():
+    from infera.evidence import safe_explanation
+    text = ("Llama‑4‑Scout is not in the catalog; available models include Llama‑3.1‑70B.\n"
+            "```\n{\"status\": \"infeasible\",\n \"data\": []}\n```\n"
+            "Relax a constraint to see candidates.")
+    assert safe_explanation("authoritative", text) == (
+        "Llama‑4‑Scout is not in the catalog; available models include Llama‑3.1‑70B.\n"
+        "Relax a constraint to see candidates.")

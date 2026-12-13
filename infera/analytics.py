@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from .database import DATASET_VERSION
-from .models import BenchmarkQuery, CostRequest, RecommendationRequest
+from .models import BenchmarkQuery, BenchmarkSummaryRequest, CostRequest, RecommendationRequest
 from .quality import combined_warnings, public_run, run_warnings
 from .repository import BenchmarkRepository
 
@@ -198,6 +198,74 @@ class BenchmarkAnalytics:
             },
             warnings=warnings,
         )
+
+    def summarize_benchmarks(self, request: BenchmarkSummaryRequest) -> dict[str, Any]:
+        """Count, minimum, median and maximum of one run-level metric across ALL matching runs."""
+        invalid = self._validate_categories({
+            "model": request.model, "profile": request.profile, "hardware": request.hardware,
+            "engine": request.engine, "concurrency": request.concurrency,
+        })
+        if invalid:
+            return invalid
+        conditions, parameters = [], []
+        for name in ("model", "profile", "hardware", "engine", "concurrency"):
+            value = getattr(request, name)
+            if value is not None:
+                conditions.append(f"{name} = ?")
+                parameters.append(value)
+        where = " AND ".join(conditions) or "TRUE"
+        metric = request.metric  # a validated Literal, safe to interpolate as an identifier
+        source = "benchmarks_validated" if request.quality_mode == "validated" else "benchmark_quality"
+        raw_total = self.repository.one(f"SELECT COUNT(*) AS n FROM benchmark_quality WHERE {where}", parameters)["n"]
+        in_scope = self.repository.one(f"SELECT COUNT(*) AS n FROM {source} WHERE {where}", parameters)["n"]
+        # Zero or missing values mean "not measured" in the source, never zero latency.
+        measured = f"{where} AND {metric} IS NOT NULL AND {metric} > 0"
+        overall = self.repository.one(
+            f"""SELECT COUNT(*) AS count, MIN({metric}) AS min, MEDIAN({metric}) AS median,
+                MAX({metric}) AS max, COUNT(DISTINCT model) AS models, COUNT(DISTINCT profile) AS profiles,
+                COUNT(DISTINCT hardware) AS hardware, COUNT(DISTINCT engine) AS engines
+            FROM {source} WHERE {measured}""", parameters)
+        unit = "ms" if metric.endswith("_ms") else "requests/s" if metric == "request_throughput" else "tokens/s"
+        statistic = metric.split("_")[0] if metric.endswith("_ms") else "per-run"
+        metadata = {
+            "raw_matching_records": raw_total, "matched_records": in_scope,
+            "quality_excluded_records": raw_total - in_scope if request.quality_mode == "validated" else 0,
+            "metric_unavailable_records": in_scope - overall["count"], "summarized_records": overall["count"],
+            "quality_mode": request.quality_mode,
+        }
+        if not overall["count"]:
+            status = "no_matching_records" if not raw_total else "insufficient_evidence"
+            return _result(status, None, metadata={**metadata, "reason": (
+                "no_measured_runs_match_filters" if not raw_total else "matching_runs_lack_valid_metric")})
+        groups, group_count = [], 0
+        if request.group_by:
+            group = request.group_by  # validated Literal
+            group_count = self.repository.one(
+                f"SELECT COUNT(DISTINCT {group}) AS n FROM {source} WHERE {measured}", parameters)["n"]
+            groups = self.repository.fetch(
+                f"""SELECT {group} AS "group", COUNT(*) AS count, MIN({metric}) AS min,
+                    MEDIAN({metric}) AS median, MAX({metric}) AS max
+                FROM {source} WHERE {measured} GROUP BY {group}
+                ORDER BY count DESC, "group" LIMIT ? OFFSET ?""",
+                [*parameters, request.limit, request.offset])
+        metadata.update({"group_count": group_count, "returned_groups": len(groups), "offset": request.offset})
+        noun = {"p99": "99th-percentile", "p90": "90th-percentile", "median": "median", "mean": "mean"}.get(statistic)
+        assumptions = [
+            f"Statistics cover all {overall['count']} matching runs before group pagination.",
+            (f"Each value is one run's {noun} {metric.split('_')[1].upper()} across that run's requests. "
+             "Minimum, median and maximum are taken across runs; they are not request-level percentiles "
+             "of the combined traffic, and the dataset records no P95.")
+            if noun else "Each value is one run's measured throughput.",
+        ]
+        warnings = []
+        if metadata["metric_unavailable_records"]:
+            warnings.append(f"{metadata['metric_unavailable_records']} matching runs lack a valid {metric} value and are excluded.")
+        if metadata["quality_excluded_records"]:
+            warnings.append(f"{metadata['quality_excluded_records']} matching recorded runs were excluded by the general quality policy.")
+        return _result("success", {
+            "metric": metric, "unit": unit, "statistic": statistic, "group_by": request.group_by,
+            "overall": dict(overall), "groups": [dict(row) for row in groups],
+        }, metadata=metadata, assumptions=assumptions, warnings=warnings)
 
     def estimate_deployment_cost(self, request: CostRequest) -> dict[str, Any]:
         rows = self.repository.fetch(

@@ -50,12 +50,25 @@ export default function App() {
   useEffect(() => localStorage.setItem(COLLAPSE_KEY, collapsed ? "1" : "0"), [collapsed]);
 
   const current = store.current;
-  const entryCount = current?.entries.length ?? 0;
+  const lastEntry = current?.entries[current.entries.length - 1];
+  const lastPending = lastEntry?.type === "turn" && lastEntry.pending;
   useEffect(() => {
-    // Follow new turns; an empty conversation keeps its introduction at the top.
-    if (entryCount) scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" });
-    else scroller.current?.scrollTo({ top: 0 });
-  }, [entryCount, store.pending, current?.id]);
+    const el = scroller.current;
+    if (!el) return;
+    if (!lastEntry) {
+      el.scrollTo({ top: 0 }); // an empty conversation keeps its introduction at the top
+      return;
+    }
+    if (lastEntry.type === "notice" || lastPending) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" }); // follow the question while it is answered
+      return;
+    }
+    // A finished answer starts at the top of the viewport so its lead and primary result are visible.
+    const answer = document.getElementById(`answer-${lastEntry.id}`);
+    if (!answer) return;
+    const top = answer.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop - 16;
+    el.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+  }, [lastEntry?.id, lastPending, current?.id]);
 
   useEffect(() => setResetError(null), [current?.id]);
 

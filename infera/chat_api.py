@@ -90,6 +90,7 @@ PRICE_OVERRIDE_FIELDS = {"hourly_prices_usd", "run_hourly_prices_usd", "hourly_u
                          "run_hourly_usd", "hardware_prices_usd"}
 ROW_FIELDS = {
     "get_catalog": ("profile", "raw_runs", "validated_runs"),
+    "summarize_benchmarks": ("group", "count", "min", "median", "max"),
     "estimate_deployment_cost": (
         "run_id", "hardware", "measured_request_throughput", "measured_output_token_throughput",
         "hourly_usd", "monthly_usd", "usd_per_1000_requests", "usd_per_million_output_tokens",
@@ -108,7 +109,8 @@ METADATA_FIELDS = (
     "priced_qualifying_records", "unpriced_qualifying_records", "returned_records",
     "matched_records", "missing_price_hardware", "offset", "quality_mode", "total_runs",
     "validated_runs", "partial_completion_flags", "zero_token_or_ttft_flags",
-    "zero_itl_flags", "approximate_memory_flags")
+    "zero_itl_flags", "approximate_memory_flags", "metric_unavailable_records", "summarized_records",
+    "group_count", "returned_groups")
 DETAIL_FIELDS = ("invalid_fields", "run_id", "hardware")
 
 
@@ -127,10 +129,30 @@ def browser_evidence(evidence: list[dict]) -> list[dict]:
         }
         if "catalog" in item:
             public["catalog"] = item["catalog"]
+        if "summary" in item:
+            public["summary"] = item["summary"]
         if isinstance(item.get("details"), dict):
             public["details"] = {key: item["details"][key] for key in DETAIL_FIELDS if key in item["details"]}
         items.append(public)
     return items
+
+
+def diagnostics(events: list[dict]) -> list[dict]:
+    """Technical details for an expandable panel: fixed labels and class names, never model text."""
+    found = []
+    for event in events:
+        if event["category"] == "grounding_check":
+            found.append({"kind": "grounding_check", "detail": "; ".join(event.get("unsupported_claims", []))})
+        elif event["category"] == "failure":
+            found.append({"kind": event.get("error_category", "failure"),
+                          "detail": event.get("error_type", "")})
+        elif event["category"] == "empty_completion_retry":
+            found.append({"kind": "empty_completion_retry", "detail": "The model returned no text; retried once."})
+    unique = []
+    for item in found:  # a correction attempt that repeats the same problem is reported once
+        if item not in unique:
+            unique.append(item)
+    return unique
 
 
 def active_analysis(session: AgentSession) -> dict | None:
@@ -264,6 +286,7 @@ def create_app(*, provider_mode: str | None = None, mcp_url: str | None = None,
                 "request_id": result.request_id, "provider_mode": result.provider_mode,
                 "evidence": browser_evidence(result.evidence),
                 "tool_executions": safe_tool_summaries(result.events),
+                "diagnostics": diagnostics(result.events),
                 "active_analysis": active_analysis(record.session),
             }
 

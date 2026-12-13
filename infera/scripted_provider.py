@@ -29,6 +29,12 @@ SCENARIOS = {
         ModelReply(content="The shortlist uses measured benchmark data and should be validated for production.",
                    finish_reason="stop"),
     ],
+    "summary": [
+        _call("summarize_benchmarks", {
+            "metric": "p99_ttft_ms", "model": "Llama-3.1-8B", "hardware": "H100", "group_by": "profile",
+        }, "summary_1"),
+        ModelReply(content="These are run-level P99 values; the dataset records no P95.", finish_reason="stop"),
+    ],
     "revise_ttft": [
         _call("recommend_deployment", {
             "operation": "revise", "max_p99_ttft_ms": 150,
@@ -47,6 +53,8 @@ SCENARIO_DETAILS = (
      "prompt": "Tighten the P99 TTFT limit to 150 ms and keep the other active constraints."},
     {"name": "cost", "label": "Estimate monthly cost", "requires": "active_selection",
      "prompt": "Estimate the hourly and monthly cost of the selected run."},
+    {"name": "summary", "label": "P99 TTFT summary", "requires": None,
+     "prompt": "Summarize run-level P99 TTFT for Llama-3.1-8B on H100 across workload profiles."},
     {"name": "catalog", "label": "Coverage by profile", "requires": None,
      "prompt": "Summarize raw and validated benchmark coverage by workload profile."},
 )
