@@ -216,3 +216,33 @@ def test_h100x2_missing_itl_and_memory_warning(analytics):
         CostRequest(run_id="81de98fb753b", hourly_usd=4.89))
     assert cost["status"] == "success"
     assert any("memory" in warning.lower() for warning in cost["warnings"])
+
+
+def test_cost_rate_precedence_uses_measured_hardware_without_chat_state(analytics):
+    run_id = "23f0b13a6567"  # H100
+    snapshot = analytics.estimate_deployment_cost(CostRequest(run_id=run_id))
+    hardware_request = CostRequest(run_id=run_id, hardware_prices_usd={"H100": 6})
+    hardware_first = analytics.estimate_deployment_cost(hardware_request)
+    hardware_again = analytics.estimate_deployment_cost(hardware_request)
+    run = analytics.estimate_deployment_cost(CostRequest(
+        run_id=run_id, hardware_prices_usd={"H100": 6}, run_hourly_usd=7))
+    assert snapshot["data"]["hourly_usd"] == 4.89
+    assert snapshot["data"]["price_scope"] == "snapshot"
+    assert hardware_first == hardware_again
+    assert hardware_first["data"]["hourly_usd"] == 6
+    assert hardware_first["data"]["price_scope"] == "hardware"
+    assert run["data"]["hourly_usd"] == 7
+    assert run["data"]["price_scope"] == "run"
+
+
+def test_recommendation_run_price_precedes_hardware_price(analytics):
+    result = analytics.recommend_deployment(RecommendationRequest(
+        model="Llama-3.1-8B", profile="chat-medium", objective="min_hourly_cost",
+        max_gpu_count=1, min_request_throughput=5, max_p99_ttft_ms=150,
+        hourly_prices_usd={"H100": 6},
+        run_hourly_prices_usd={"23f0b13a6567": 2}, limit=1,
+    ))
+    assert result["status"] == "success"
+    assert result["data"][0]["run_id"] == "23f0b13a6567"
+    assert result["data"][0]["hourly_usd"] == 2
+    assert result["data"][0]["price_scope"] == "run"

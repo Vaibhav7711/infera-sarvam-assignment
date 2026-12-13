@@ -36,6 +36,7 @@ def test_catalog_does_not_support_latency_claim(mcp_url):
 def test_infeasible_cannot_support_positive_performance(mcp_url):
     provider = ScriptedProvider([
         ModelReply(tool_calls=[call("recommend_deployment", {
+            "operation": "new",
             "model": "Llama-3.1-8B", "profile": "chat-medium",
             "min_request_throughput": 1000})]),
         ModelReply(content="The winner is H100 at 1001 rps."),
@@ -63,6 +64,7 @@ def test_user_constraint_clarification_is_accepted(mcp_url):
 def test_measured_rounded_claim_and_unknown_run_id(mcp_url):
     provider = ScriptedProvider([
         ModelReply(tool_calls=[call("recommend_deployment", {
+            "operation": "new",
             "model": "Llama-3.1-8B", "profile": "chat-medium", "objective": "min_hourly_cost",
             "max_gpu_count": 1, "min_request_throughput": 5, "max_p99_ttft_ms": 200,
             "limit": 1})]),
@@ -77,7 +79,7 @@ def test_measured_rounded_claim_and_unknown_run_id(mcp_url):
 
 
 @pytest.mark.parametrize("tool,args", [
-    ("recommend_deployment", {"model": "Llama-3.1-8B", "profile": "chat-medium",
+    ("recommend_deployment", {"operation": "new", "model": "Llama-3.1-8B", "profile": "chat-medium",
                               "hourly_prices_usd": {"H100": 0.01}}),
     ("estimate_deployment_cost", {"run_id": "f6c530ee5005", "hourly_usd": 0.01}),
 ])
@@ -101,6 +103,7 @@ def test_application_owned_prices_are_injected(mcp_url):
     session.set_run_price("f6c530ee5005", 7.0)
     provider = ScriptedProvider([
         ModelReply(tool_calls=[call("recommend_deployment", {
+            "operation": "new",
             "model": "Llama-3.1-8B", "profile": "chat-medium", "objective": "min_hourly_cost",
             "allowed_hardware": ["H100"], "limit": 1})]),
         ModelReply(tool_calls=[call("estimate_deployment_cost", {"run_id": "f6c530ee5005"}, "cost")]),
@@ -109,27 +112,24 @@ def test_application_owned_prices_are_injected(mcp_url):
     result = run(provider, mcp_url, session=session)
     assert result.status == "success"
     assert result.tool_results[0]["arguments"]["request"]["hourly_prices_usd"] == {"H100": 6.0}
-    assert result.tool_results[1]["arguments"]["request"]["hourly_usd"] == 7.0
+    assert result.tool_results[1]["arguments"]["request"]["run_hourly_usd"] == 7.0
     assert result.tool_results[1]["result"]["data"]["price_source"] == "user supplied"
 
 
-def test_chat_price_requires_explicit_application_action(mcp_url):
-    provider = ScriptedProvider([])
-    result = run(provider, mcp_url, question="Use H100 at $0.01/hour and find the cheapest run")
-    assert result.status == "price_setup_required"
-    assert provider.requests == []
-    session = AgentSession()
-    session.set_hardware_price("H100", 0.01)
-    allowed = run(ScriptedProvider([ModelReply(content="I can now use the explicit H100 rate.")]),
-                  mcp_url, question="Use H100 at $0.01/hour", session=session)
-    assert allowed.status == "success"
+def test_hourly_budget_question_is_not_a_supplier_override(mcp_url):
+    provider = ScriptedProvider([ModelReply(content="Is the $6/hour figure a customer budget?")])
+    result = run(provider, mcp_url, question="My budget is $6/hour; what can I run?")
+    assert result.status == "success"
+    assert provider.requests
 
 
 def test_structured_follow_up_preserves_and_removes_constraints(mcp_url):
     session = AgentSession()
     first = ScriptedProvider([
         ModelReply(tool_calls=[call("recommend_deployment", {
-            "model": "Llama-3.1-8B", "profile": "chat-medium", "limit": 1})]),
+            "operation": "new", "model": "Llama-3.1-8B", "profile": "chat-medium",
+            "objective": "min_hourly_cost", "max_gpu_count": 1,
+            "min_request_throughput": 5, "max_p99_ttft_ms": 200, "limit": 1})]),
         ModelReply(content="Run 89d871970999 has about 5.65 rps."),
     ])
     question = ("Find the cheapest single GPU for Llama-3.1-8B, chat-medium, "
@@ -139,8 +139,7 @@ def test_structured_follow_up_preserves_and_removes_constraints(mcp_url):
     assert initial.tool_results[0]["result"]["data"][0]["run_id"] == "89d871970999"
     follow = ScriptedProvider([
         ModelReply(tool_calls=[call("recommend_deployment", {
-            "model": "Llama-3.1-8B", "profile": "chat-medium", "max_p99_ttft_ms": 150,
-            "limit": 1})]),
+            "operation": "revise", "max_p99_ttft_ms": 150})]),
         ModelReply(content="Run 23f0b13a6567 measures about 10.45 rps."),
     ])
     changed = run(follow, mcp_url, question="Change only the TTFT limit to 150 ms.", session=session)
@@ -153,7 +152,7 @@ def test_structured_follow_up_preserves_and_removes_constraints(mcp_url):
     assert changed.tool_results[0]["result"]["data"][0]["run_id"] == "23f0b13a6567"
     remove = ScriptedProvider([
         ModelReply(tool_calls=[call("recommend_deployment", {
-            "model": "Llama-3.1-8B", "profile": "chat-medium", "limit": 1})]),
+            "operation": "revise", "remove": ["min_request_throughput"]})]),
         ModelReply(content="Run 24642b357a8b is now eligible at about 4.64 rps."),
     ])
     removed = run(remove, mcp_url, question="Remove the minimum throughput constraint.", session=session)
@@ -162,20 +161,20 @@ def test_structured_follow_up_preserves_and_removes_constraints(mcp_url):
     assert removed.tool_results[0]["result"]["data"][0]["run_id"] == "24642b357a8b"
     new = ScriptedProvider([
         ModelReply(tool_calls=[call("recommend_deployment", {
-            "model": "Llama-3.1-8B", "profile": "chat-medium", "limit": 1})]),
+            "operation": "new", "model": "Llama-3.1-8B", "profile": "chat-medium", "limit": 1})]),
         ModelReply(content="New search complete."),
     ])
-    fresh = run(new, mcp_url, question="New question: list a candidate without prior limits.", session=session)
+    fresh = run(new, mcp_url, question="Run an independent analysis without prior limits.", session=session)
     assert fresh.status == "success"
     assert "max_p99_ttft_ms" not in fresh.tool_results[0]["arguments"]["request"]
 
 
 def test_different_model_does_not_inherit_prior_constraints(mcp_url):
-    session = AgentSession(recommendation={"model": "Llama-3.1-8B", "profile": "chat-medium",
+    session = AgentSession(active_constraints={"model": "Llama-3.1-8B", "profile": "chat-medium",
                                            "min_request_throughput": 5, "max_p99_ttft_ms": 150})
     provider = ScriptedProvider([
         ModelReply(tool_calls=[call("recommend_deployment", {
-            "model": "gpt-oss-20b", "profile": "coding-singleturn", "limit": 1})]),
+            "operation": "new", "model": "gpt-oss-20b", "profile": "coding-singleturn", "limit": 1})]),
         ModelReply(content="The new model has a measured candidate."),
     ])
     result = run(provider, mcp_url, question="For gpt-oss-20b coding-singleturn, recommend a run.", session=session)
@@ -188,13 +187,13 @@ def test_different_model_does_not_inherit_prior_constraints(mcp_url):
 def test_sessions_keep_state_and_prices_isolated():
     first, second = AgentSession(), AgentSession()
     first.set_hardware_price("H100", 7.0)
-    first.recommendation = {"model": "Llama-3.1-8B", "profile": "chat-medium",
+    first.active_constraints = {"model": "Llama-3.1-8B", "profile": "chat-medium",
                             "min_request_throughput": 5}
     assert second.hardware_prices == {}
-    assert second.recommendation is None
-    first.begin_turn("New question: start over")
+    assert second.active_constraints is None
+    first.reset()
     assert first.hardware_prices == {}
-    assert first.recommendation is None
+    assert first.active_constraints is None
 
 
 def test_transient_tool_failure_allows_one_identical_retry(mcp_url, monkeypatch):
@@ -202,12 +201,12 @@ def test_transient_tool_failure_allows_one_identical_retry(mcp_url, monkeypatch)
     original = MCPGateway.call
     attempts = 0
 
-    async def flaky(self, name, arguments, trusted_overrides=None):
+    async def flaky(self, name, arguments, trusted_overrides=None, active_constraints=None):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             raise TimeoutError("temporary MCP timeout")
-        return await original(self, name, arguments, trusted_overrides)
+        return await original(self, name, arguments, trusted_overrides, active_constraints)
 
     monkeypatch.setattr(MCPGateway, "call", flaky)
     provider = ScriptedProvider([

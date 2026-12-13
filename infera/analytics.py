@@ -210,8 +210,14 @@ class BenchmarkAnalytics:
                 metadata={"reason": "unknown_run_id"},
             )
         run = rows[0]
-        price = request.hourly_usd
-        price_source = "user supplied"
+        invalid = self._validate_categories({"hourly_prices_usd": list(request.hardware_prices_usd)})
+        if invalid:
+            return invalid
+        run_price = request.run_hourly_usd if request.run_hourly_usd is not None else request.hourly_usd
+        hardware_price = request.hardware_prices_usd.get(run["hardware"])
+        price = run_price if run_price is not None else hardware_price
+        price_scope = "run" if run_price is not None else "hardware" if hardware_price is not None else "snapshot"
+        price_source = "user supplied" if price is not None else None
         price_source_url = None
         price_observed_on = None
         provider_configuration = None
@@ -252,6 +258,7 @@ class BenchmarkAnalytics:
                 if run["output_token_throughput"] > 0 else None
             ),
             "price_source": price_source,
+            "price_scope": price_scope,
             "price_source_url": price_source_url,
             "price_observed_on": price_observed_on,
             "provider_configuration": provider_configuration,
@@ -394,19 +401,15 @@ class BenchmarkAnalytics:
         for hardware, details in prices.items():
             if details["hourly_usd"] <= 0:
                 raise ValueError(f"Hourly price for {hardware} must be positive")
-        missing_price_hardware = sorted({
-            run["hardware"] for run in eligible if run["hardware"] not in prices
-        })
-        metadata["priced_qualifying_records"] = sum(
-            run["hardware"] in prices for run in eligible
-        )
-        metadata["unpriced_qualifying_records"] = (
-            len(eligible) - metadata["priced_qualifying_records"]
-        )
         for run in eligible:
+            run_price = request.run_hourly_prices_usd.get(run["run_id"])
             details = prices.get(run["hardware"])
-            run["hourly_usd"] = details["hourly_usd"] if details else None
-            run["price_source"] = details["source"] if details else None
+            run["hourly_usd"] = run_price if run_price is not None else details["hourly_usd"] if details else None
+            run["price_source"] = "user supplied" if run_price is not None else details["source"] if details else None
+            run["price_scope"] = "run" if run_price is not None else "hardware" if run["hardware"] in request.hourly_prices_usd else "snapshot" if details else None
+        missing_price_hardware = sorted({run["hardware"] for run in eligible if run["hourly_usd"] is None})
+        metadata["priced_qualifying_records"] = sum(run["hourly_usd"] is not None for run in eligible)
+        metadata["unpriced_qualifying_records"] = len(eligible) - metadata["priced_qualifying_records"]
         warnings = []
         if quality_excluded:
             warnings.append(f"{quality_excluded} matching recorded runs were excluded by the general quality policy.")

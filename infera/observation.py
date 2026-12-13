@@ -7,7 +7,8 @@ import json
 
 RUN_KEYS = ("run_id", "model", "profile", "hardware", "engine", "concurrency",
             "request_throughput", "p99_ttft_ms", "p99_tpot_ms", "p99_itl_ms",
-            "p99_e2el_ms", "hourly_usd", "monthly_usd", "price_source",
+            "p99_e2el_ms", "hourly_usd", "monthly_usd", "price_source", "price_scope",
+            "usd_per_1000_requests", "usd_per_million_output_tokens",
             "quality_warnings", "constraint_margins")
 META_KEYS = ("reason", "raw_matching_records", "quality_excluded_records",
              "general_quality_eligible_records", "required_metric_available_records",

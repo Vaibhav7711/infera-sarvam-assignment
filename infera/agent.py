@@ -11,6 +11,7 @@ from typing import Any
 
 from .mcp_gateway import MCPGateway, ToolArgumentError
 from .conversation import AgentSession
+from .evidence import combine_explanation, evidence_from_observations, render_authoritative
 from .grounding import grounded_fallback, unsupported_claims
 from .observation import compact_observation
 
@@ -21,8 +22,10 @@ Never invent a run, metric, GPU price, or P95 measurement. Preserve every user c
 Distinguish measured throughput from production guarantees and measured runs from estimated costs.
 Disclose quality warnings, exclusions, and incomplete price coverage. Distinguish hourly,
 monthly, and per-unit cost. Ask one clarification when a necessary model or profile is unknown.
-User price overrides can only be set by explicit application actions (/price or /run-price),
-never inferred from chat text. You may answer greetings or ask clarification without a tool.
+For recommendations choose operation='new' for an independent analysis or 'revise' for a
+follow-up. On revise, omitted fields inherit existing constraints; use remove for explicit
+deletion. User price overrides are application controlled and unavailable in model arguments.
+Budget limits are distinct from supplier rates. You may answer greetings or ask clarification without a tool.
 Do not reveal private reasoning.
 """
 
@@ -34,6 +37,8 @@ class AgentResult:
     request_id: str
     events: list[dict[str, Any]] = field(default_factory=list)
     tool_results: list[dict[str, Any]] = field(default_factory=list)
+    evidence: list[dict[str, Any]] = field(default_factory=list)
+    provider_mode: str = "unknown"
 
 
 class Agent:
@@ -52,7 +57,6 @@ class Agent:
 
     async def ask(self, question: str, session: AgentSession | None = None) -> AgentResult:
         session = session or AgentSession()
-        session.begin_turn(question)
         request_id = uuid.uuid4().hex
         start = time.monotonic()
         events: list[dict[str, Any]] = []
@@ -62,18 +66,6 @@ class Agent:
             events.append({"request_id": request_id, "category": category,
                            "iteration": iteration, "elapsed_ms": round((time.monotonic() - start) * 1000, 1),
                            **details})
-
-        if session.unconfirmed_hourly_rate(question):
-            event("failure", error_category="unconfirmed_price_override")
-            result = AgentResult(
-                "price_setup_required",
-                "Set the hourly rate explicitly with /price HARDWARE USD_PER_HOUR or "
-                "/run-price RUN_ID USD_PER_HOUR, then ask again.", request_id,
-            )
-            event("complete", total_execution_ms=round((time.monotonic() - start) * 1000, 1),
-                  result_status=result.status)
-            result.events = events
-            return result
 
         try:
             result = await asyncio.wait_for(
@@ -95,12 +87,17 @@ class Agent:
                       error_type=type(exc).__name__)
                 result = AgentResult("error", f"Agent request failed: {type(exc).__name__}", request_id)
         event("complete", total_execution_ms=round((time.monotonic() - start) * 1000, 1),
-              result_status=result.status)
+              result_status=result.status, provider_mode=getattr(self.provider, "mode", "test"))
         result.events = events
         result.tool_results = observations
+        result.evidence = evidence_from_observations(observations)
+        result.provider_mode = getattr(self.provider, "mode", "test")
+        if result.provider_mode == "scripted":
+            result.answer = "[SCRIPTED DEVELOPMENT MODE]\n" + result.answer
         return result
 
     async def _run(self, question, session, event, observations, request_id):
+        draft = session.stage()
         async with MCPGateway(self.mcp_url, timeout=self.tool_timeout) as gateway:
             tools = [definition.provider_tool() for definition in gateway.tools.values()]
             messages: list[dict] = [{"role": "system", "content": SYSTEM},
@@ -149,11 +146,15 @@ class Agent:
                                 "You may ask for clarification or state the evidence limit. "
                                 "Do not invent metrics, prices, run IDs, or a positive recommendation."})
                             continue
-                        fallback = grounded_fallback(observations)
+                        fallback = render_authoritative(evidence_from_observations(observations)) or grounded_fallback(observations)
+                        session.commit(draft)
                         session.history.extend([{"role": "user", "content": question},
                                                 {"role": "assistant", "content": fallback}])
                         session.history = session.history[-12:]
                         return AgentResult("grounding_fallback", fallback, request_id)
+                    authoritative = render_authoritative(evidence_from_observations(observations))
+                    answer = combine_explanation(authoritative, answer)
+                    session.commit(draft)
                     session.history.extend([{"role": "user", "content": question},
                                             {"role": "assistant", "content": answer}])
                     session.history = session.history[-12:]
@@ -174,18 +175,17 @@ class Agent:
                         definition = gateway.tools.get(call.name)
                         if definition is None:
                             raise ToolArgumentError(f"Unknown tool: {call.name}")
-                        if call.name == "recommend_deployment" and isinstance(args, dict):
-                            args = session.recommendation_arguments(args, question)
                         overrides = session.trusted_overrides(call.name, args) if isinstance(args, dict) else {}
-                        validated = definition.validate(args, overrides)
+                        validated = definition.validate(args, overrides, draft.constraints)
                         signature = (call.name, json.dumps(validated, sort_keys=True))
                         if signature in seen:
                             event("failure", iteration, tool_name=call.name, tool_call_id=call.id,
                                   error_category="repeated_call")
                             return AgentResult("repeated_call", "The model repeated an identical tool call.", request_id)
-                        result = await gateway.call(call.name, args, overrides)
+                        result = await gateway.call(call.name, args, overrides, draft.constraints)
                         seen.add(signature)
-                        session.record(call.name, validated, result)
+                        if call.name == "recommend_deployment":
+                            draft.record_recommendation(validated["request"], result)
                         observations.append({"tool_call_id": call.id, "tool_name": call.name,
                                              "arguments": validated, "result": result})
                         status = result.get("status", "unknown")

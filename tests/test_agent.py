@@ -41,16 +41,17 @@ def test_discovery_schema_and_strict_execution(mcp_url, monkeypatch):
             definition = gateway.tools["recommend_deployment"]
             assert definition.flattened
             assert "request" not in definition.provider_schema["properties"]
-            assert definition.provider_schema["required"] == ["model", "profile"]
+            assert definition.provider_schema["required"] == ["operation"]
+            assert definition.provider_schema["properties"]["operation"]["enum"] == ["new", "revise"]
             assert definition.provider_schema["additionalProperties"] is False
             assert definition.provider_schema["properties"]["limit"]["maximum"] == 10
-            assert definition.validate({"model": "Llama-3.1-8B", "profile": "chat-medium"}) == {
+            assert definition.validate({"operation": "new", "model": "Llama-3.1-8B", "profile": "chat-medium"}) == {
                 "request": {"model": "Llama-3.1-8B", "profile": "chat-medium"}}
             with pytest.raises(ToolArgumentError):
                 definition.validate({"request": {"model": "Llama-3.1-8B", "profile": "chat-medium"},
                                      "allowed_hardware": ["H100"]})
             with pytest.raises(ToolArgumentError):
-                definition.validate({"model": "Llama-3.1-8B", "profile": "chat-medium", "limit": 999})
+                definition.validate({"operation": "new", "model": "Llama-3.1-8B", "profile": "chat-medium", "limit": 999})
     asyncio.run(check())
 
 
@@ -85,6 +86,7 @@ def test_multiple_sequential_and_same_response_calls(mcp_url):
 def test_recommendation_then_cost(mcp_url):
     provider = ScriptedProvider([
         ModelReply(tool_calls=[call("recommend_deployment", {
+            "operation": "new",
             "model": "Llama-3.1-8B", "profile": "chat-medium", "concurrency": 1,
             "max_p99_e2el_ms": 3000, "max_gpu_count": 2, "limit": 1,
         })]),
@@ -148,6 +150,7 @@ def test_domain_statuses_and_follow_up(mcp_url):
     session = AgentSession()
     first = ScriptedProvider([
         ModelReply(tool_calls=[call("recommend_deployment", {
+            "operation": "new",
             "model": "Llama-3.1-8B", "profile": "chat-medium", "min_request_throughput": 1000})]),
         ModelReply(content="No measured run satisfies that limit."),
     ])
@@ -155,6 +158,7 @@ def test_domain_statuses_and_follow_up(mcp_url):
     assert result.tool_results[0]["result"]["status"] == "infeasible"
     second = ScriptedProvider([
         ModelReply(tool_calls=[call("recommend_deployment", {
+            "operation": "new",
             "model": "gpt-oss-20b", "profile": "coding-singleturn", "allowed_hardware": ["H100x2"],
             "allowed_engines": ["vllm"], "max_p99_itl_ms": 10000})]),
         ModelReply(content="ITL evidence is unavailable."),

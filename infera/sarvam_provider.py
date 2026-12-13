@@ -4,31 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import os
-from dataclasses import dataclass, field
 
 from openai import AsyncOpenAI, APITimeoutError, APIConnectionError, RateLimitError, InternalServerError
+from .provider import ModelReply, ModelToolCall
 
 
 MODEL = "deepseekv4.1-flash-1017"
 BASE_URL = "https://api.sarvam.ai/v2"
 
 
-@dataclass
-class ModelToolCall:
-    id: str
-    name: str
-    arguments: str
-
-
-@dataclass
-class ModelReply:
-    content: str | None = None
-    tool_calls: list[ModelToolCall] = field(default_factory=list)
-    usage: dict | None = None
-    finish_reason: str | None = None
-
-
 class SarvamProvider:
+    mode = "sarvam"
     def __init__(self, api_key: str | None = None, *, model: str = MODEL, base_url: str = BASE_URL,
                  http_client=None):
         key = api_key or os.getenv("SARVAM_API_KEY")

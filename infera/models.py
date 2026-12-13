@@ -11,6 +11,7 @@ NUMERIC_FIELDS = {
     "concurrency", "min_request_throughput", "max_p99_ttft_ms",
     "max_p99_tpot_ms", "max_p99_itl_ms", "max_p99_e2el_ms",
     "max_gpu_count", "limit", "offset", "hourly_usd",
+    "run_hourly_usd",
     "operating_hours_per_month", "utilization",
 }
 
@@ -25,9 +26,10 @@ class StrictModel(BaseModel):
             for name in NUMERIC_FIELDS & values.keys():
                 if isinstance(values[name], bool):
                     raise ValueError(f"{name} must be a number, not a boolean")
-            prices = values.get("hourly_prices_usd")
-            if isinstance(prices, dict) and any(isinstance(price, bool) for price in prices.values()):
-                raise ValueError("hourly_prices_usd values must be numbers, not booleans")
+            for field_name in ("hourly_prices_usd", "run_hourly_prices_usd", "hardware_prices_usd"):
+                prices = values.get(field_name)
+                if isinstance(prices, dict) and any(isinstance(price, bool) for price in prices.values()):
+                    raise ValueError(f"{field_name} values must be numbers, not booleans")
         return values
 
 
@@ -66,11 +68,20 @@ class RecommendationRequest(StrictModel):
     allowed_hardware: list[CatalogValue] | None = Field(default=None, min_length=1, description="Optional nonempty list of exact hardware identifiers.")
     allowed_engines: list[CatalogValue] | None = Field(default=None, min_length=1, description="Optional nonempty list of exact serving engine identifiers.")
     hourly_prices_usd: dict[str, PositiveFloat] = Field(default_factory=dict, description="User-supplied USD per hour for each entire named hardware configuration; overrides the source snapshot.")
+    run_hourly_prices_usd: dict[str, PositiveFloat] = Field(default_factory=dict, description="Explicit USD per hour for individual recorded runs; takes precedence over hardware rates.")
     limit: int = Field(default=3, ge=1, le=10, description="Maximum returned candidates, at most 10.")
 
 
 class CostRequest(StrictModel):
     run_id: str = Field(min_length=1, description="Exact measured run ID.")
-    hourly_usd: float | None = Field(default=None, gt=0, description="Optional override in USD per hour for the entire hardware configuration.")
+    hourly_usd: float | None = Field(default=None, gt=0, description="Legacy explicit run rate in USD per hour.")
+    run_hourly_usd: float | None = Field(default=None, gt=0, description="Explicit USD per hour for this exact run; highest precedence.")
+    hardware_prices_usd: dict[str, PositiveFloat] = Field(default_factory=dict, description="Explicit USD per hour rates keyed by measured hardware configuration.")
     operating_hours_per_month: float = Field(default=730, gt=0, le=744, description="Billable operating hours per month; default 730.")
     utilization: float = Field(default=1, gt=0, le=1, description="Fraction of measured throughput used during operating hours; default 1.")
+
+    @model_validator(mode="after")
+    def no_conflicting_run_prices(self):
+        if self.hourly_usd is not None and self.run_hourly_usd is not None:
+            raise ValueError("Specify only one run-specific hourly rate")
+        return self

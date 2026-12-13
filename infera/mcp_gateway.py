@@ -17,8 +17,8 @@ class ToolArgumentError(ValueError):
 
 
 APP_CONTROLLED_FIELDS = {
-    "recommend_deployment": "hourly_prices_usd",
-    "estimate_deployment_cost": "hourly_usd",
+    "recommend_deployment": {"hourly_prices_usd", "run_hourly_prices_usd"},
+    "estimate_deployment_cost": {"hourly_usd", "run_hourly_usd", "hardware_prices_usd"},
 }
 
 
@@ -53,10 +53,26 @@ class ToolDefinition:
         if flattened:
             schema = schema["properties"]["request"]
         provider_schema = copy.deepcopy(schema)
-        controlled = APP_CONTROLLED_FIELDS.get(tool.name)
-        if controlled:
-            provider_schema.get("properties", {}).pop(controlled, None)
-            provider_schema["required"] = [name for name in provider_schema.get("required", []) if name != controlled]
+        controlled = APP_CONTROLLED_FIELDS.get(tool.name, set())
+        for field in controlled:
+            provider_schema.get("properties", {}).pop(field, None)
+        provider_schema["required"] = [name for name in provider_schema.get("required", []) if name not in controlled]
+        if tool.name == "recommend_deployment":
+            optional = sorted(set(provider_schema["properties"]) - {"model", "profile"})
+            provider_schema["properties"]["operation"] = {
+                "type": "string", "enum": ["new", "revise"],
+                "description": "Use new for an independent analysis; revise to change the active recommendation."
+            }
+            provider_schema["properties"]["remove"] = {
+                "type": "array", "uniqueItems": True,
+                "items": {"type": "string", "enum": optional},
+                "description": "Optional fields to delete from the active recommendation during revise."
+            }
+            provider_schema["required"] = ["operation"]
+            provider_schema["description"] = (
+                "new requires model and profile; revise inherits omitted fields from the active analysis. "
+                "State is committed only after a completed analytical decision."
+            )
         Draft202012Validator.check_schema(original)
         Draft202012Validator.check_schema(provider_schema)
         return cls(tool.name, tool.description or "", original, provider_schema, flattened)
@@ -67,13 +83,40 @@ class ToolDefinition:
             "parameters": self.provider_schema,
         }}
 
-    def validate(self, arguments, trusted_overrides: dict | None = None):
+    def validate(self, arguments, trusted_overrides: dict | None = None,
+                 active_constraints: dict | None = None):
         if not isinstance(arguments, dict):
             raise ToolArgumentError("Tool arguments must be a JSON object")
         errors = list(Draft202012Validator(self.provider_schema).iter_errors(arguments))
         if errors:
             raise ToolArgumentError("; ".join(error.message for error in errors[:3]))
-        completed = {**arguments, **(trusted_overrides or {})}
+        if self.name == "recommend_deployment":
+            operation = arguments["operation"]
+            remove = arguments.get("remove", [])
+            changes = {key: value for key, value in arguments.items() if key not in {"operation", "remove"}}
+            if any(value is None for value in changes.values()):
+                raise ToolArgumentError("Use remove to delete an optional constraint; null is not an update")
+            if operation == "new":
+                if remove:
+                    raise ToolArgumentError("new cannot remove fields")
+                if "model" not in changes or "profile" not in changes:
+                    raise ToolArgumentError("new requires model and profile")
+                completed = changes
+            else:
+                if active_constraints is None:
+                    raise ToolArgumentError("revise requires an active recommendation")
+                if any(field in changes for field in remove):
+                    raise ToolArgumentError("A field cannot be changed and removed together")
+                if any(key in changes and changes[key] != active_constraints.get(key)
+                       for key in ("model", "profile")):
+                    raise ToolArgumentError("revise cannot change model or profile; use new")
+                completed = copy.deepcopy(active_constraints)
+                for field in remove:
+                    completed.pop(field, None)
+                completed.update(changes)
+        else:
+            completed = dict(arguments)
+        completed.update(trusted_overrides or {})
         mcp_arguments = {"request": completed} if self.flattened else completed
         errors = list(Draft202012Validator(self.mcp_schema).iter_errors(mcp_arguments))
         if errors:
@@ -129,11 +172,12 @@ class MCPGateway:
             seen_cursors.add(cursor)
         self.tools = discovered
 
-    async def call(self, name: str, arguments: dict, trusted_overrides: dict | None = None):
+    async def call(self, name: str, arguments: dict, trusted_overrides: dict | None = None,
+                   active_constraints: dict | None = None):
         definition = self.tools.get(name)
         if definition is None:
             raise ToolArgumentError(f"Unknown tool: {name}")
-        mcp_arguments = definition.validate(arguments, trusted_overrides)
+        mcp_arguments = definition.validate(arguments, trusted_overrides, active_constraints)
         result = await asyncio.wait_for(
             self.client.call_tool(name, mcp_arguments, read_timeout_seconds=self.timeout), self.timeout
         )

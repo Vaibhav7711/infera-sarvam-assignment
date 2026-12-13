@@ -1,4 +1,4 @@
-"""Minimal terminal chat using the live Sarvam model and MCP server."""
+"""Terminal chat with explicit Sarvam or offline scripted provider mode."""
 
 import argparse
 import asyncio
@@ -7,12 +7,21 @@ import os
 
 from .agent import Agent, AgentSession
 from .sarvam_provider import SarvamProvider
+from .scripted_provider import SCENARIOS, ScriptedProvider
 
 
-async def chat(url: str, show_events: bool):
-    provider = SarvamProvider()
-    agent = Agent(provider, url)
+def make_provider(mode: str, scenario: str):
+    if mode == "sarvam":
+        return SarvamProvider()
+    if mode == "scripted":
+        return ScriptedProvider.scenario(scenario)
+    raise ValueError("INFERA_PROVIDER must be sarvam or scripted")
+
+
+async def chat(url: str, show_events: bool, mode: str, scenario: str):
+    provider = make_provider(mode, scenario)
     session = AgentSession()
+    print(f"Provider mode: {mode}" + (f"; scripted scenario: {scenario}" if mode == "scripted" else ""))
     try:
         while True:
             try:
@@ -22,6 +31,17 @@ async def chat(url: str, show_events: bool):
             if question.lower() in {"exit", "quit"}:
                 break
             if not question:
+                continue
+            if question == "/reset":
+                session.reset()
+                print("Conversation and pricing state reset.")
+                continue
+            if question.startswith("/scenario ") and mode == "scripted":
+                scenario = question.split(maxsplit=1)[1]
+                if scenario not in SCENARIOS:
+                    print("Choose a scenario: " + ", ".join(SCENARIOS))
+                    continue
+                print(f"Scripted scenario: {scenario}")
                 continue
             if question.startswith("/price ") or question.startswith("/run-price "):
                 parts = question.split()
@@ -39,7 +59,9 @@ async def chat(url: str, show_events: bool):
                     continue
                 print(f"Recorded explicit override: {parts[1]} = ${rate:g}/hour")
                 continue
-            result = await agent.ask(question, session)
+            if mode == "scripted":
+                provider = ScriptedProvider.scenario(scenario)
+            result = await Agent(provider, url).ask(question, session)
             print(f"Infera> {result.answer}")
             if show_events:
                 print(json.dumps(result.events, indent=2, default=str))
@@ -51,8 +73,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mcp-url", default=os.getenv("INFERA_MCP_URL", "http://127.0.0.1:8001/mcp"))
     parser.add_argument("--events", action="store_true")
+    parser.add_argument("--scenario", choices=sorted(SCENARIOS), default="cheapest_single_gpu")
     options = parser.parse_args()
-    asyncio.run(chat(options.mcp_url, options.events))
+    asyncio.run(chat(options.mcp_url, options.events, os.getenv("INFERA_PROVIDER", "sarvam"), options.scenario))
 
 
 if __name__ == "__main__":

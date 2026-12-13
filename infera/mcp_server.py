@@ -85,8 +85,8 @@ def create_server(database_path: Path = DEFAULT_DATABASE) -> MCPServer:
     @server.tool(
         description=(
             "Estimate hourly, monthly, per-thousand-request, and per-million-output-token "
-            "cost for one measured run. Supply hourly_usd for the entire hardware "
-            "configuration to override the source snapshot. Defaults are 730 operating "
+            "cost for one measured run. Explicit run rates override hardware rates, "
+            "which override the source snapshot. Defaults are 730 operating "
             "hours per month and 100% utilization. Use for a known run ID, not to rank "
             "candidate configurations."
         ),
