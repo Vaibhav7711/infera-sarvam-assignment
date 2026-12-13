@@ -50,7 +50,39 @@ class BenchmarkAnalytics:
     def __init__(self, repository: BenchmarkRepository):
         self.repository = repository
 
+    def _validate_categories(self, selections: dict[str, Any]) -> dict[str, Any] | None:
+        invalid = {}
+        for field, selected in selections.items():
+            if selected is None:
+                continue
+            catalog_field = field.removeprefix("allowed_")
+            if field == "hourly_prices_usd":
+                catalog_field = "hardware"
+            elif catalog_field == "engines":
+                catalog_field = "engine"
+            elif catalog_field == "hardware":
+                catalog_field = "hardware"
+            valid_values = [
+                row[catalog_field]
+                for row in self.repository.fetch(
+                    f"SELECT DISTINCT {catalog_field} FROM benchmarks_raw ORDER BY {catalog_field}"
+                )
+            ]
+            selected_values = selected if isinstance(selected, list) else [selected]
+            unknown = [value for value in selected_values if value not in valid_values]
+            if unknown:
+                invalid[field] = {"unknown": unknown, "valid_values": valid_values}
+        if invalid:
+            return _result(
+                "invalid_input", {"invalid_fields": invalid},
+                metadata={"reason": "unknown_categorical_value"},
+            )
+        return None
+
     def get_catalog(self, model: str | None = None) -> dict[str, Any]:
+        invalid = self._validate_categories({"model": model})
+        if invalid:
+            return invalid
         fields = {}
         for name in ("model", "hardware", "engine", "profile", "concurrency"):
             fields[name] = [
@@ -64,6 +96,13 @@ class BenchmarkAnalytics:
         counts = self.repository.one(
             """
             SELECT COUNT(*) AS total_runs,
+                COUNT(*) FILTER (
+                    WHERE NOT partial_completion_inferred
+                      AND NOT zero_token_or_ttft_metric
+                      AND NOT zero_tpot_metric
+                      AND NOT COALESCE(approximate_weight_memory_exceeds_vram, false)
+                      AND request_throughput > 0 AND p99_e2el_ms > 0
+                ) AS validated_runs,
                 COALESCE(SUM(CAST(partial_completion_inferred AS INTEGER)), 0) AS partial_completion_flags,
                 COALESCE(SUM(CAST(zero_token_or_ttft_metric AS INTEGER)), 0) AS zero_token_or_ttft_flags,
                 COALESCE(SUM(CAST(zero_itl_metric AS INTEGER)), 0) AS zero_itl_flags,
@@ -73,12 +112,15 @@ class BenchmarkAnalytics:
             """ + (" WHERE model = ?" if model else ""),
             [model] if model else [],
         )
-        if model:
-            fields["profile_coverage"] = self.repository.fetch(
-                "SELECT profile, COUNT(*) AS runs FROM benchmarks_raw "
-                "WHERE model = ? GROUP BY profile ORDER BY profile",
-                [model],
-            )
+        fields["profile_coverage"] = self.repository.fetch(
+            """SELECT raw.profile, COUNT(*) AS raw_runs,
+                COUNT(validated.run_id) AS validated_runs
+            FROM benchmarks_raw AS raw
+            LEFT JOIN benchmarks_validated AS validated ON raw.run_id = validated.run_id
+            """ + ("WHERE raw.model = ? " if model else "")
+            + "GROUP BY raw.profile ORDER BY raw.profile",
+            [model] if model else [],
+        )
         fields["metrics"] = [
             "request_throughput", "output_token_throughput", "p99_ttft_ms",
             "p99_tpot_ms", "p99_itl_ms", "p99_e2el_ms",
@@ -86,6 +128,13 @@ class BenchmarkAnalytics:
         return _result("success" if counts["total_runs"] else "no_matching_records", fields, metadata=counts)
 
     def query_benchmarks(self, request: BenchmarkQuery) -> dict[str, Any]:
+        invalid = self._validate_categories({
+            "model": request.model, "profile": request.profile,
+            "hardware": request.hardware, "engine": request.engine,
+            "concurrency": request.concurrency,
+        })
+        if invalid:
+            return invalid
         conditions: list[str] = []
         parameters: list[Any] = []
         for name in ("model", "profile", "hardware", "engine", "concurrency"):
@@ -106,15 +155,24 @@ class BenchmarkAnalytics:
             conditions.append("p99_e2el_ms > 0 AND p99_e2el_ms <= ?")
             parameters.append(request.max_p99_e2el_ms)
 
-        source = "benchmark_quality" if request.include_flagged else "benchmarks_validated"
+        if request.quality_mode == "exploratory":
+            conditions.append(f"{request.sort_by} > 0")
+        source = "benchmarks_validated" if request.quality_mode == "validated" else "benchmark_quality"
         where = "WHERE " + " AND ".join(conditions) if conditions else ""
         total = self.repository.one(
             f"SELECT COUNT(*) AS count FROM {source} {where}", parameters
         )["count"]
+        raw_total = self.repository.one(
+            f"SELECT COUNT(*) AS count FROM benchmark_quality {where}", parameters
+        )["count"]
         order = "DESC" if request.descending else "ASC"
+        invalid_last = (
+            f"CASE WHEN {request.sort_by} <= 0 THEN 1 ELSE 0 END ASC, "
+            if request.quality_mode == "all" else ""
+        )
         rows = self.repository.fetch(
             f"SELECT {RUN_COLUMNS} FROM {source} {where} "
-            f"ORDER BY {request.sort_by} {order}, run_id ASC LIMIT ? OFFSET ?",
+            f"ORDER BY {invalid_last}{request.sort_by} {order}, run_id ASC LIMIT ? OFFSET ?",
             [*parameters, request.limit, request.offset],
         )
         warnings = []
@@ -124,10 +182,25 @@ class BenchmarkAnalytics:
             warnings.append("Some returned metric values are zero and may be unavailable.")
         if any(row["approximate_weight_memory_exceeds_vram"] for row in rows):
             warnings.append("Some runs have approximate BF16 weight size above listed GPU memory; offloading is unknown.")
+        if request.quality_mode != "validated":
+            warnings.append("Exploratory measurements may fail recommendation quality checks.")
+        status = "success" if total else "no_matching_records"
+        if not total and request.quality_mode == "validated" and raw_total:
+            status = "insufficient_evidence"
+        reason = {
+            "no_matching_records": "no_measured_runs_match_filters",
+            "insufficient_evidence": "matching_runs_fail_quality_policy",
+        }.get(status)
         return _result(
-            "success" if total else "no_matching_records",
+            status,
             rows,
-            metadata={"matched_records": total, "returned_records": len(rows), "offset": request.offset},
+            metadata={
+                "raw_matching_records": raw_total,
+                "quality_excluded_records": raw_total - total if request.quality_mode == "validated" else 0,
+                "matched_records": total, "returned_records": len(rows),
+                "offset": request.offset, "quality_mode": request.quality_mode,
+                "reason": reason,
+            },
             warnings=warnings,
         )
 
@@ -137,21 +210,32 @@ class BenchmarkAnalytics:
             [request.run_id],
         )
         if not rows:
-            return _result("no_matching_records", None)
+            return _result(
+                "no_matching_records", None,
+                metadata={"reason": "unknown_run_id"},
+            )
         run = rows[0]
         price = request.hourly_usd
         price_source = "user supplied"
+        price_source_url = None
+        price_observed_on = None
+        provider_configuration = None
         if price is None:
             stored = self.repository.fetch(
-                "SELECT hourly_usd, source FROM gpu_pricing WHERE hardware = ?",
+                """SELECT hourly_usd, source, source_url, checked_on, provider_configuration
+                FROM gpu_pricing WHERE hardware = ?""",
                 [run["hardware"]],
             )
             if not stored:
                 return _result(
                     "missing_data", {"run_id": request.run_id, "hardware": run["hardware"]},
+                    metadata={"reason": "price_unavailable"},
                     warnings=["No hourly price is available for this hardware configuration."],
                 )
             price, price_source = stored[0]["hourly_usd"], stored[0]["source"]
+            price_source_url = stored[0]["source_url"]
+            price_observed_on = stored[0]["checked_on"].isoformat()
+            provider_configuration = stored[0]["provider_configuration"]
 
         effective_seconds = 3600 * request.utilization
         data = {
@@ -167,6 +251,9 @@ class BenchmarkAnalytics:
                 if run["output_token_throughput"] > 0 else None
             ),
             "price_source": price_source,
+            "price_source_url": price_source_url,
+            "price_observed_on": price_observed_on,
+            "provider_configuration": provider_configuration,
         }
         warnings = []
         if run["partial_completion_inferred"]:
@@ -185,61 +272,124 @@ class BenchmarkAnalytics:
         )
 
     def recommend_deployment(self, request: RecommendationRequest) -> dict[str, Any]:
-        raw_count = self.repository.one(
-            "SELECT COUNT(*) AS count FROM benchmarks_raw WHERE model = ? AND profile = ?",
-            [request.model, request.profile],
-        )["count"]
-        if not raw_count:
-            return _result("no_matching_records", [], metadata={"matched_records": 0})
+        invalid = self._validate_categories({
+            "model": request.model, "profile": request.profile,
+            "concurrency": request.concurrency,
+            "allowed_hardware": request.allowed_hardware,
+            "allowed_engines": request.allowed_engines,
+            "hourly_prices_usd": list(request.hourly_prices_usd),
+        })
+        if invalid:
+            return invalid
 
-        candidates = self.repository.fetch(
-            f"SELECT {RUN_COLUMNS} FROM benchmarks_validated WHERE model = ? AND profile = ?",
-            [request.model, request.profile],
-        )
+        def in_scope(run: dict[str, Any]) -> bool:
+            if request.concurrency is not None and run["concurrency"] != request.concurrency:
+                return False
+            if request.allowed_hardware is not None and run["hardware"] not in request.allowed_hardware:
+                return False
+            if request.allowed_engines is not None and run["engine"] not in request.allowed_engines:
+                return False
+            if request.max_gpu_count is not None and _gpu_count(run["hardware"]) > request.max_gpu_count:
+                return False
+            return True
+
+        def meets_performance(run: dict[str, Any]) -> bool:
+            if request.min_request_throughput is not None and run["request_throughput"] < request.min_request_throughput:
+                return False
+            if request.max_p99_ttft_ms is not None and (run["p99_ttft_ms"] <= 0 or run["p99_ttft_ms"] > request.max_p99_ttft_ms):
+                return False
+            if request.max_p99_tpot_ms is not None and (run["p99_tpot_ms"] <= 0 or run["p99_tpot_ms"] > request.max_p99_tpot_ms):
+                return False
+            if request.max_p99_itl_ms is not None and (run["zero_itl_metric"] or run["p99_itl_ms"] > request.max_p99_itl_ms):
+                return False
+            if request.max_p99_e2el_ms is not None and (run["p99_e2el_ms"] <= 0 or run["p99_e2el_ms"] > request.max_p99_e2el_ms):
+                return False
+            return True
+
+        parameters = [request.model, request.profile]
+        raw_rows = [
+            run for run in self.repository.fetch(
+                f"SELECT {RUN_COLUMNS} FROM benchmark_quality WHERE model = ? AND profile = ?",
+                parameters,
+            ) if in_scope(run)
+        ]
+        candidates = [
+            run for run in self.repository.fetch(
+                f"SELECT {RUN_COLUMNS} FROM benchmarks_validated WHERE model = ? AND profile = ?",
+                parameters,
+            ) if in_scope(run)
+        ]
+        raw_count = len(raw_rows)
         quality_excluded = raw_count - len(candidates)
+        metadata = {
+            "raw_matching_records": raw_count,
+            "quality_excluded_records": quality_excluded,
+            "performance_qualified_records": 0,
+            "priced_qualifying_records": 0,
+            "unpriced_qualifying_records": 0,
+            "returned_records": 0,
+        }
+        if not raw_count:
+            return _result(
+                "no_matching_records", [],
+                metadata={**metadata, "reason": "no_measured_combination"},
+            )
+        if not candidates:
+            return _result(
+                "insufficient_evidence", [],
+                metadata={**metadata, "reason": "all_matching_runs_fail_quality_policy"},
+                warnings=["All matching measured runs were excluded by the recommendation quality policy."],
+            )
+
         eligible = []
         for run in candidates:
-            if request.concurrency is not None and run["concurrency"] != request.concurrency:
-                continue
-            if request.allowed_hardware is not None and run["hardware"] not in request.allowed_hardware:
-                continue
-            if request.allowed_engines is not None and run["engine"] not in request.allowed_engines:
-                continue
-            if request.max_gpu_count is not None and _gpu_count(run["hardware"]) > request.max_gpu_count:
-                continue
-            if request.min_request_throughput is not None and run["request_throughput"] < request.min_request_throughput:
-                continue
-            if request.max_p99_ttft_ms is not None and run["p99_ttft_ms"] > request.max_p99_ttft_ms:
-                continue
-            if request.max_p99_tpot_ms is not None and run["p99_tpot_ms"] > request.max_p99_tpot_ms:
-                continue
-            if request.max_p99_itl_ms is not None and (run["zero_itl_metric"] or run["p99_itl_ms"] > request.max_p99_itl_ms):
-                continue
-            if request.max_p99_e2el_ms is not None and run["p99_e2el_ms"] > request.max_p99_e2el_ms:
+            if not meets_performance(run):
                 continue
             run["gpu_count"] = _gpu_count(run["hardware"])
             eligible.append(run)
+        metadata["performance_qualified_records"] = len(eligible)
 
         if not eligible:
+            flagged_qualified = any(meets_performance(run) for run in raw_rows)
             return _result(
-                "infeasible", [],
-                metadata={"matched_records": raw_count, "quality_excluded": quality_excluded, "qualifying_records": 0},
-                warnings=["No validated measured run satisfies all supplied constraints."],
+                "insufficient_evidence" if flagged_qualified else "infeasible", [],
+                metadata={
+                    **metadata,
+                    "reason": (
+                        "only_quality_excluded_runs_satisfy_constraints"
+                        if flagged_qualified else "validated_runs_fail_performance_constraints"
+                    ),
+                },
+                warnings=[
+                    "Only quality-excluded runs satisfy the performance constraints."
+                    if flagged_qualified else "No validated measured run satisfies all supplied constraints."
+                ],
             )
 
         prices = {
-            row["hardware"]: row["hourly_usd"]
-            for row in self.repository.fetch("SELECT hardware, hourly_usd FROM gpu_pricing")
+            row["hardware"]: {"hourly_usd": row["hourly_usd"], "source": row["source"]}
+            for row in self.repository.fetch("SELECT hardware, hourly_usd, source FROM gpu_pricing")
         }
-        prices.update(request.hourly_prices_usd)
-        for hardware, price in prices.items():
-            if price <= 0:
+        prices.update({
+            hardware: {"hourly_usd": price, "source": "user supplied"}
+            for hardware, price in request.hourly_prices_usd.items()
+        })
+        for hardware, details in prices.items():
+            if details["hourly_usd"] <= 0:
                 raise ValueError(f"Hourly price for {hardware} must be positive")
         missing_price_hardware = sorted({
             run["hardware"] for run in eligible if run["hardware"] not in prices
         })
+        metadata["priced_qualifying_records"] = sum(
+            run["hardware"] in prices for run in eligible
+        )
+        metadata["unpriced_qualifying_records"] = (
+            len(eligible) - metadata["priced_qualifying_records"]
+        )
         for run in eligible:
-            run["hourly_usd"] = prices.get(run["hardware"])
+            details = prices.get(run["hardware"])
+            run["hourly_usd"] = details["hourly_usd"] if details else None
+            run["price_source"] = details["source"] if details else None
         warnings = []
         if request.objective == "min_hourly_cost":
             eligible = [run for run in eligible if run["hourly_usd"] is not None]
@@ -251,7 +401,10 @@ class BenchmarkAnalytics:
             if not eligible:
                 return _result(
                     "missing_data", [],
-                    metadata={"matched_records": raw_count, "quality_excluded": quality_excluded},
+                    metadata={
+                        **metadata, "missing_price_hardware": missing_price_hardware,
+                        "reason": "no_performance_qualified_run_has_price",
+                    },
                     warnings=warnings,
                 )
             eligible.sort(key=lambda run: (run["hourly_usd"], -run["request_throughput"], run["run_id"]))
@@ -278,12 +431,14 @@ class BenchmarkAnalytics:
             "partial_coverage" if request.objective == "min_hourly_cost" and missing_price_hardware else "success",
             selected,
             metadata={
-                "matched_records": raw_count,
-                "quality_excluded": quality_excluded,
-                "qualifying_records": len(eligible),
+                **metadata,
                 "returned_records": len(selected),
                 "missing_price_hardware": missing_price_hardware if request.objective == "min_hourly_cost" else [],
+                "reason": "incomplete_price_coverage" if request.objective == "min_hourly_cost" and missing_price_hardware else None,
             },
-            assumptions=["Each candidate is a recorded run for the selected model and workload profile."],
+            assumptions=[
+                "Each candidate is a recorded run for the selected model and workload profile.",
+                "Concurrent request levels may differ between candidates unless concurrency is specified.",
+            ],
             warnings=warnings,
         )

@@ -53,6 +53,13 @@ or suspicious data.
   constrained recommendation.
 - No run has a null value in any source column, and no run has nonpositive
   request throughput or P99 end-to-end latency.
+- Seven workload profiles have zero validated runs under the conservative
+  recommendation policy: `swebench-multiturn-short`,
+  `swebench-multiturn-medium`, `terminalbench-multiturn-short`,
+  `terminalbench-multiturn-medium`, `osworld-multiturn-short`,
+  `osworld-multiturn-medium`, and `osworld-multiturn-long`. For
+  `Llama-3.1-8B` with `osworld-multiturn-short`, all 32 raw runs are excluded.
+  The analytical service reports `insufficient_evidence` for this case.
 
 The upstream card says summaries use successful requests and configurations
 below a 75% completion threshold were excluded. It does not provide raw

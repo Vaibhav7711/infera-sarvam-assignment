@@ -5,6 +5,7 @@ description = "Measured inference benchmark analytics for ML platform engineers"
 requires-python = ">=3.11"
 dependencies = [
     "duckdb>=1.4,<3",
+    "mcp>=2,<3",
     "pydantic>=2.12,<3",
 ]
 

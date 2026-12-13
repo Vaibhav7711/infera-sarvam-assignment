@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import csv
 from pathlib import Path
 
 import duckdb
 
 
 DEFAULT_SOURCE = Path(__file__).resolve().parents[1] / "data" / "trace_replay_summary.parquet"
+PRICING_SNAPSHOT = Path(__file__).resolve().parents[1] / "data" / "gpu_pricing_snapshot.csv"
 SOURCE_SHA256 = "568efbdae473a830ba792317fb09cfba0ea4f667db67b93d28e72637a5c71d1e"
 DATASET_VERSION = "AgentPerfBench 1.0 / 722f2b9d8a6acd222811f4e210a96865f774f6ee"
 GPU_MEMORY_GB = {"2080Ti": 11, "3090": 24, "A100-40GB": 40, "H100": 80}
@@ -65,10 +67,35 @@ def initialize_database(database_path: Path, source_path: Path = DEFAULT_SOURCE)
                 hardware VARCHAR PRIMARY KEY,
                 hourly_usd DOUBLE NOT NULL CHECK (hourly_usd > 0),
                 source VARCHAR NOT NULL,
-                checked_on DATE NOT NULL
+                checked_on DATE NOT NULL,
+                provider VARCHAR,
+                provider_configuration VARCHAR,
+                gpu_count INTEGER,
+                currency VARCHAR,
+                source_url VARCHAR
             )
             """
         )
+        for name, column_type in (
+            ("provider", "VARCHAR"), ("provider_configuration", "VARCHAR"),
+            ("gpu_count", "INTEGER"), ("currency", "VARCHAR"),
+            ("source_url", "VARCHAR"),
+        ):
+            connection.execute(f"ALTER TABLE gpu_pricing ADD COLUMN IF NOT EXISTS {name} {column_type}")
+        with PRICING_SNAPSHOT.open(newline="") as pricing_file:
+            for price in csv.DictReader(pricing_file):
+                connection.execute(
+                    """INSERT INTO gpu_pricing (
+                        hardware, hourly_usd, source, checked_on, provider,
+                        provider_configuration, gpu_count, currency, source_url
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+                    [
+                        price["hardware"], float(price["hourly_usd"]),
+                        price["provider"], price["observed_on"],
+                        price["provider"], price["provider_configuration"],
+                        int(price["gpu_count"]), price["currency"], price["source_url"],
+                    ],
+                )
         connection.execute(
             """CREATE TABLE IF NOT EXISTS hardware_specs (
                 hardware VARCHAR PRIMARY KEY,

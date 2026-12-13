@@ -41,3 +41,33 @@ def test_source_integrity_and_changed_source_rejection(tmp_path: Path):
     other_source.write_bytes(b"different source")
     with pytest.raises(ValueError, match="different dataset"):
         initialize_database(database_path, other_source)
+
+
+def test_pricing_snapshot_is_loaded_with_provenance(analytics):
+    prices = analytics.repository.fetch(
+        """SELECT hardware, hourly_usd, provider, provider_configuration,
+            gpu_count, currency, source_url, checked_on
+        FROM gpu_pricing ORDER BY hardware"""
+    )
+    assert [(row["hardware"], row["hourly_usd"]) for row in prices] == [
+        ("A100-40GB", 1.99), ("H100", 4.89)
+    ]
+    assert all(row["provider"] == "Lambda Cloud" for row in prices)
+    assert all(row["gpu_count"] == 1 and row["currency"] == "USD" for row in prices)
+    assert all(row["source_url"] == "https://lambda.com/pricing" for row in prices)
+
+
+def test_seven_workload_profiles_have_no_validated_runs(analytics):
+    rows = analytics.repository.fetch(
+        """SELECT raw.profile, COUNT(*) AS raw_runs,
+            COUNT(validated.run_id) AS validated_runs
+        FROM benchmarks_raw AS raw
+        LEFT JOIN benchmarks_validated AS validated ON raw.run_id = validated.run_id
+        GROUP BY raw.profile HAVING validated_runs = 0"""
+    )
+    assert {row["profile"] for row in rows} == {
+        "swebench-multiturn-short", "swebench-multiturn-medium",
+        "terminalbench-multiturn-short", "terminalbench-multiturn-medium",
+        "osworld-multiturn-short", "osworld-multiturn-medium",
+        "osworld-multiturn-long",
+    }
