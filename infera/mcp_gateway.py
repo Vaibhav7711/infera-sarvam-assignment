@@ -16,6 +16,12 @@ class ToolArgumentError(ValueError):
     pass
 
 
+APP_CONTROLLED_FIELDS = {
+    "recommend_deployment": "hourly_prices_usd",
+    "estimate_deployment_cost": "hourly_usd",
+}
+
+
 def _inline_refs(value, definitions):
     if isinstance(value, list):
         return [_inline_refs(item, definitions) for item in value]
@@ -46,9 +52,14 @@ class ToolDefinition:
         flattened = set(schema.get("properties", {})) == {"request"} and schema.get("required") == ["request"]
         if flattened:
             schema = schema["properties"]["request"]
+        provider_schema = copy.deepcopy(schema)
+        controlled = APP_CONTROLLED_FIELDS.get(tool.name)
+        if controlled:
+            provider_schema.get("properties", {}).pop(controlled, None)
+            provider_schema["required"] = [name for name in provider_schema.get("required", []) if name != controlled]
         Draft202012Validator.check_schema(original)
-        Draft202012Validator.check_schema(schema)
-        return cls(tool.name, tool.description or "", original, schema, flattened)
+        Draft202012Validator.check_schema(provider_schema)
+        return cls(tool.name, tool.description or "", original, provider_schema, flattened)
 
     def provider_tool(self):
         return {"type": "function", "function": {
@@ -56,13 +67,14 @@ class ToolDefinition:
             "parameters": self.provider_schema,
         }}
 
-    def validate(self, arguments):
+    def validate(self, arguments, trusted_overrides: dict | None = None):
         if not isinstance(arguments, dict):
             raise ToolArgumentError("Tool arguments must be a JSON object")
         errors = list(Draft202012Validator(self.provider_schema).iter_errors(arguments))
         if errors:
             raise ToolArgumentError("; ".join(error.message for error in errors[:3]))
-        mcp_arguments = {"request": arguments} if self.flattened else arguments
+        completed = {**arguments, **(trusted_overrides or {})}
+        mcp_arguments = {"request": completed} if self.flattened else completed
         errors = list(Draft202012Validator(self.mcp_schema).iter_errors(mcp_arguments))
         if errors:
             raise ToolArgumentError("; ".join(error.message for error in errors[:3]))
@@ -117,11 +129,11 @@ class MCPGateway:
             seen_cursors.add(cursor)
         self.tools = discovered
 
-    async def call(self, name: str, arguments: dict):
+    async def call(self, name: str, arguments: dict, trusted_overrides: dict | None = None):
         definition = self.tools.get(name)
         if definition is None:
             raise ToolArgumentError(f"Unknown tool: {name}")
-        mcp_arguments = definition.validate(arguments)
+        mcp_arguments = definition.validate(arguments, trusted_overrides)
         result = await asyncio.wait_for(
             self.client.call_tool(name, mcp_arguments, read_timeout_seconds=self.timeout), self.timeout
         )

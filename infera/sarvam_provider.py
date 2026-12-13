@@ -25,6 +25,7 @@ class ModelReply:
     content: str | None = None
     tool_calls: list[ModelToolCall] = field(default_factory=list)
     usage: dict | None = None
+    finish_reason: str | None = None
 
 
 class SarvamProvider:
@@ -38,24 +39,29 @@ class SarvamProvider:
         self.model = model
 
     async def complete(self, messages: list[dict], tools: list[dict], *, timeout: float) -> ModelReply:
-        for attempt in range(2):
-            try:
-                response = await asyncio.wait_for(self.client.chat.completions.create(
-                    model=self.model, messages=messages, tools=tools or None,
-                    tool_choice="auto" if tools else None, max_tokens=2048,
-                ), timeout)
-                message = response.choices[0].message
-                return ModelReply(
-                    content=message.content,
-                    tool_calls=[ModelToolCall(id=call.id, name=call.function.name,
-                                              arguments=call.function.arguments)
-                                for call in (message.tool_calls or [])],
-                    usage=response.usage.model_dump() if response.usage else None,
-                )
-            except (APITimeoutError, APIConnectionError, RateLimitError, InternalServerError):
-                if attempt:
-                    raise
-                await asyncio.sleep(0.5)
+        async with asyncio.timeout(timeout):
+            for attempt in range(2):
+                try:
+                    response = await self.client.chat.completions.create(
+                        model=self.model, messages=messages, tools=tools or None,
+                        tool_choice="auto" if tools else None, max_tokens=2048,
+                    )
+                    if not response.choices:
+                        return ModelReply(finish_reason="empty")
+                    choice = response.choices[0]
+                    message = choice.message
+                    return ModelReply(
+                        content=message.content,
+                        tool_calls=[ModelToolCall(id=call.id, name=call.function.name,
+                                                  arguments=call.function.arguments)
+                                    for call in (message.tool_calls or [])],
+                        usage=response.usage.model_dump() if response.usage else None,
+                        finish_reason=choice.finish_reason,
+                    )
+                except (APITimeoutError, APIConnectionError, RateLimitError, InternalServerError):
+                    if attempt:
+                        raise
+                    await asyncio.sleep(min(0.5, timeout / 10))
 
     async def close(self):
         await self.client.close()

@@ -58,16 +58,21 @@ uv run python -m infera.chat_cli --events
 ```
 
 The optional credited live smoke asks for a measured recommendation and exits
-successfully only when Sarvam selects and executes an MCP tool:
+successfully only when a relevant analytical tool returns a qualifying run and
+the final answer cites that run ID:
 
 ```sh
 uv run python -m infera.live_smoke
 ```
 
 `INFERA_MCP_URL` changes the MCP endpoint. The CLI keeps the last six user and
-assistant turns. The model key stays in the environment and is never written
-to the repository. Without a key, the offline tests still cover agent control
-flow; no live model outcome is claimed.
+assistant turns and application-owned recommendation state. To supply a custom
+rate, explicitly enter `/price H100 6.00` for hardware or
+`/run-price f6c530ee5005 7.00` for one run before asking the question. Model
+tool calls cannot set those override fields. A new task/reset phrase clears
+the conversation state and price overrides. The model key stays in the
+environment and is never written to the repository. Without a key, the offline
+tests still cover agent control flow; no live model outcome is claimed.
 
 See [architecture](ARCHITECTURE.md), [data source](data/SOURCE.md),
 [column profile](data/PROFILE.md), and the

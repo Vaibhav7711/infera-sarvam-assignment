@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
 from .mcp_gateway import MCPGateway, ToolArgumentError
+from .conversation import AgentSession
+from .grounding import grounded_fallback, unsupported_claims
+from .observation import compact_observation
 
 
 SYSTEM = """You assist ML platform engineers using measured AgentPerfBench trace-replay data.
@@ -19,7 +21,9 @@ Never invent a run, metric, GPU price, or P95 measurement. Preserve every user c
 Distinguish measured throughput from production guarantees and measured runs from estimated costs.
 Disclose quality warnings, exclusions, and incomplete price coverage. Distinguish hourly,
 monthly, and per-unit cost. Ask one clarification when a necessary model or profile is unknown.
-You may answer greetings or ask clarification without a tool. Do not reveal private reasoning.
+User price overrides can only be set by explicit application actions (/price or /run-price),
+never inferred from chat text. You may answer greetings or ask clarification without a tool.
+Do not reveal private reasoning.
 """
 
 
@@ -32,15 +36,11 @@ class AgentResult:
     tool_results: list[dict[str, Any]] = field(default_factory=list)
 
 
-class AgentSession:
-    def __init__(self):
-        self.history: list[dict[str, str]] = []
-
-
 class Agent:
     def __init__(self, provider, mcp_url: str, *, max_iterations: int = 6,
                  max_tool_calls: int = 10, tool_timeout: float = 15,
-                 provider_timeout: float = 30, total_timeout: float = 120):
+                 provider_timeout: float = 30, total_timeout: float = 120,
+                 max_corrections: int = 1):
         self.provider = provider
         self.mcp_url = mcp_url
         self.max_iterations = max_iterations
@@ -48,9 +48,11 @@ class Agent:
         self.tool_timeout = tool_timeout
         self.provider_timeout = provider_timeout
         self.total_timeout = total_timeout
+        self.max_corrections = max_corrections
 
     async def ask(self, question: str, session: AgentSession | None = None) -> AgentResult:
         session = session or AgentSession()
+        session.begin_turn(question)
         request_id = uuid.uuid4().hex
         start = time.monotonic()
         events: list[dict[str, Any]] = []
@@ -60,6 +62,18 @@ class Agent:
             events.append({"request_id": request_id, "category": category,
                            "iteration": iteration, "elapsed_ms": round((time.monotonic() - start) * 1000, 1),
                            **details})
+
+        if session.unconfirmed_hourly_rate(question):
+            event("failure", error_category="unconfirmed_price_override")
+            result = AgentResult(
+                "price_setup_required",
+                "Set the hourly rate explicitly with /price HARDWARE USD_PER_HOUR or "
+                "/run-price RUN_ID USD_PER_HOUR, then ask again.", request_id,
+            )
+            event("complete", total_execution_ms=round((time.monotonic() - start) * 1000, 1),
+                  result_status=result.status)
+            result.events = events
+            return result
 
         try:
             result = await asyncio.wait_for(
@@ -76,7 +90,8 @@ class Agent:
                 event("failure", error_category="overall_timeout")
                 result = AgentResult("timeout", "The request exceeded its time limit.", request_id)
             else:
-                event("failure", error_category="connection_or_provider",
+                category = "mcp_connection" if not any(item["category"] == "model" for item in events) else "provider_failure"
+                event("failure", error_category=category,
                       error_type=type(exc).__name__)
                 result = AgentResult("error", f"Agent request failed: {type(exc).__name__}", request_id)
         event("complete", total_execution_ms=round((time.monotonic() - start) * 1000, 1),
@@ -89,9 +104,11 @@ class Agent:
         async with MCPGateway(self.mcp_url, timeout=self.tool_timeout) as gateway:
             tools = [definition.provider_tool() for definition in gateway.tools.values()]
             messages: list[dict] = [{"role": "system", "content": SYSTEM},
+                                    *([{"role": "system", "content": session.context()}] if session.context() else []),
                                     *session.history[-12:], {"role": "user", "content": question}]
             seen: set[tuple[str, str]] = set()
             tool_count = 0
+            corrections = 0
             for iteration in range(1, self.max_iterations + 1):
                 began = time.monotonic()
                 try:
@@ -104,12 +121,39 @@ class Agent:
                           provider_latency_ms=round((time.monotonic() - began) * 1000, 1))
                     return AgentResult("timeout", "The model provider timed out.", request_id)
                 event("model", iteration, provider_latency_ms=round((time.monotonic() - began) * 1000, 1),
-                      token_usage=reply.usage)
+                      token_usage=reply.usage, finish_reason=reply.finish_reason)
+                if reply.finish_reason == "length":
+                    event("failure", iteration, error_category="truncated_generation")
+                    return AgentResult("truncated_generation", "The model response was truncated. Please retry.", request_id)
+                if reply.tool_calls and reply.finish_reason not in {None, "tool_calls"}:
+                    event("failure", iteration, error_category="incomplete_tool_calls")
+                    return AgentResult("incomplete_tool_calls", "The model did not finish its tool call.", request_id)
+                if not reply.tool_calls and reply.finish_reason not in {None, "stop"}:
+                    event("failure", iteration, error_category="unexpected_termination")
+                    return AgentResult("unexpected_termination", "The model stopped unexpectedly.", request_id)
                 if not reply.tool_calls:
-                    answer = reply.content or "I could not produce an answer from the available evidence."
-                    if not observations and re.search(r"\b\d+(?:\.\d+)?\s*(?:ms|rps|requests/s|USD|\$|tokens/s)\b", answer, re.I):
-                        event("failure", iteration, error_category="ungrounded_numeric_answer")
-                        return AgentResult("ungrounded_answer", "I need measured data before giving benchmark numbers.", request_id)
+                    if not reply.content or not reply.content.strip():
+                        event("failure", iteration, error_category="empty_completion")
+                        return AgentResult("empty_completion", "The model returned an empty answer.", request_id)
+                    answer = reply.content.strip()
+                    unsupported = unsupported_claims(answer, question, observations)
+                    if unsupported:
+                        event("grounding_check", iteration, error_category="unsupported_claim",
+                              unsupported_claims=unsupported)
+                        if corrections < self.max_corrections and iteration < self.max_iterations:
+                            corrections += 1
+                            messages.append({"role": "assistant", "content": answer})
+                            messages.append({"role": "user", "content":
+                                "Revise your answer using only measured tool evidence. "
+                                "Unsupported claims: " + "; ".join(unsupported) + ". "
+                                "You may ask for clarification or state the evidence limit. "
+                                "Do not invent metrics, prices, run IDs, or a positive recommendation."})
+                            continue
+                        fallback = grounded_fallback(observations)
+                        session.history.extend([{"role": "user", "content": question},
+                                                {"role": "assistant", "content": fallback}])
+                        session.history = session.history[-12:]
+                        return AgentResult("grounding_fallback", fallback, request_id)
                     session.history.extend([{"role": "user", "content": question},
                                             {"role": "assistant", "content": answer}])
                     session.history = session.history[-12:]
@@ -130,25 +174,22 @@ class Agent:
                         definition = gateway.tools.get(call.name)
                         if definition is None:
                             raise ToolArgumentError(f"Unknown tool: {call.name}")
-                        validated = definition.validate(args)
+                        if call.name == "recommend_deployment" and isinstance(args, dict):
+                            args = session.recommendation_arguments(args, question)
+                        overrides = session.trusted_overrides(call.name, args) if isinstance(args, dict) else {}
+                        validated = definition.validate(args, overrides)
                         signature = (call.name, json.dumps(validated, sort_keys=True))
                         if signature in seen:
                             event("failure", iteration, tool_name=call.name, tool_call_id=call.id,
                                   error_category="repeated_call")
                             return AgentResult("repeated_call", "The model repeated an identical tool call.", request_id)
+                        result = await gateway.call(call.name, args, overrides)
                         seen.add(signature)
-                        result = await gateway.call(call.name, args)
+                        session.record(call.name, validated, result)
                         observations.append({"tool_call_id": call.id, "tool_name": call.name,
                                              "arguments": validated, "result": result})
                         status = result.get("status", "unknown")
-                        payload = json.dumps(result, default=str)
-                        if len(payload) > 8000:
-                            compact = dict(result)
-                            if isinstance(compact.get("data"), list):
-                                compact["data"] = compact["data"][:5]
-                                compact["metadata"] = {**compact.get("metadata", {}),
-                                                       "model_context_truncated": True}
-                            payload = json.dumps(compact, default=str)[:8000]
+                        payload = compact_observation(result)
                         event("tool", iteration, tool_name=call.name, tool_call_id=call.id,
                               validated_arguments=validated,
                               tool_latency_ms=round((time.monotonic() - began) * 1000, 1),

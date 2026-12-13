@@ -97,6 +97,14 @@ the model's JSON against this schema, wraps it into `{"request": ...}` and
 validates against the original MCP schema. `get_catalog` stays unwrapped.
 This conservative normalization is used because live provider schema
 acceptance could not be checked without a key; a credited live test remains.
+The provider-facing recommendation and cost schemas omit
+`hourly_prices_usd` and `hourly_usd`. An application-controlled session method
+records a user's explicit positive finite hourly rate, and the tool boundary
+inserts it after validating model-proposed arguments. The CLI exposes this as
+`/price HARDWARE RATE` and `/run-price RUN_ID RATE`. Plain chat text containing
+an unconfirmed hourly dollar rate stops with `price_setup_required`; it does
+not silently run a recommendation at a different rate. Direct analytical MCP
+calls still accept legitimate supplied prices.
 
 The Sarvam adapter uses the OpenAI Python client with base URL
 `https://api.sarvam.ai/v2`, model `deepseekv4.1-flash-1017`, Bearer
@@ -108,13 +116,18 @@ tool-call message intact, appends a `role="tool"` message with the matching
 [Sarvam Chat Completion V2](https://docs.sarvam.ai/api-reference/chat/chat-completions-v2)
 and [Sarvam tool calling](https://docs.sarvam.ai/api/token-factory/chat-completions).
 Private `reasoning_content` is never stored or emitted.
+The provider returns `finish_reason` with every reply. `length` produces a
+truncation outcome, an empty completion is rejected, and unexpected
+termination or incomplete tool calls cannot become successful answers.
 
 There is no hardcoded question-to-tool routing. The loop permits up to six
 model iterations and ten tool calls per user turn, both configurable. Calls
 run sequentially so multiple calls in one response remain ordered. Provider,
 tool, and overall timeouts are separate. The provider retries a transient
 connection, rate, or server error once and has SDK retries disabled. Exact
-repeated calls stop the turn. Malformed JSON, unknown tools, or invalid
+repeated completed MCP calls stop the turn; a failed transport call may be retried
+within the existing call and iteration budgets. One provider timeout covers
+both attempts and retry delay. Malformed JSON, unknown tools, or invalid
 arguments become bounded tool errors that the model can repair. MCP execution
 errors also become tool observations. Domain statuses such as `infeasible`
 and `insufficient_evidence` remain normal structured results. Cancellation
@@ -124,10 +137,32 @@ Each turn emits request ID, iteration, provider timing and token usage when
 available, validated tool arguments, tool timing, domain status or error
 category, and total duration. Full tool results are retained separately for
 future UI rendering; model observations cap large row lists. The session
-keeps the last six user/assistant turns for follow-up changes. A lightweight
-guard rejects an unsupported numeric answer when no tool ran. It cannot
-verify every natural-language claim, so answer grounding still depends on
-the system instruction and visible tool observations.
+keeps the last six user/assistant turns plus a structured prior recommendation,
+selected run IDs, verified run/hardware associations, and explicit prices.
+For a same-model/profile follow-up, named updates change only the stated
+constraint and retain the others. Explicit removal drops the named constraint.
+A new task phrase resets state, while a different model/profile does not
+inherit the old recommendation. The model still selects tools.
+
+The grounding check reads full structured results, separately from the
+model's prose. A catalog call contributes no latency evidence, and an
+infeasible result contributes no positive measured candidate. It checks
+common latency, throughput, cost, and run ID claims against successful
+analytical results with a small rounding tolerance. User-stated limits can
+appear in clarifying questions and clearly labeled constraint references.
+One bounded correction can use tool evidence; if it still fails, the agent
+returns a deterministic grounded fallback. Tool observations are compacted as
+data before JSON serialization, retaining status, warnings, key counts and
+run IDs. Full results remain available in `AgentResult.tool_results`.
+
+These checks deterministically prevent the reviewed fabricated $9999/month,
+catalog-only 999 ms, infeasible 1001 rps, and invented model-supplied price
+cases. They do not prove every free-text claim. Unitless numbers, subtle
+cross-row attribution, qualitative comparisons, and incomplete caveats can
+still depend on model quality. The live smoke applies an additional task-level
+check for a qualifying benchmark and an answer that cites its run ID.
+Each chat owns a separate `AgentSession`; callers should serialize turns for
+one session. Concurrent turns sharing one session are outside this checkpoint.
 
 ## Verification at this checkpoint
 
@@ -136,8 +171,12 @@ database. It covers single and multiple calls, call IDs, recommendation then
 cost, invalid and misplaced arguments, unknown tools, repeated calls,
 iteration and call budgets, provider timeout, connection failure, domain
 outcomes, and follow-up context. A mock HTTP transport checks the Sarvam
-request shape. The Phase 3 checkpoint suite passed **29 tests** locally with
-`uv run pytest -q` on 2026-12-13. `python -m infera.live_smoke` is the
+request shape. Reliability regressions test fabricated numeric claims,
+legitimate clarification, price provenance, the exact 200-to-150 ms follow-up,
+constraint removal and reset, termination reasons, retry deadlines, safe
+compaction, and false-positive live smoke results. The Phase 3 finalization
+suite passed **49 tests** locally with `uv run pytest -q` on 2026-12-13.
+`python -m infera.live_smoke` is the
 optional credited test.
 No live Sarvam call was run because `SARVAM_API_KEY` was unavailable in this
 workspace. Provider acceptance of the normalized function schemas and
@@ -185,11 +224,10 @@ discovered schemas are authoritative.
 - [x] Implement the Sarvam adapter and bounded model-selected tool loop.
 - [ ] Deliver a browser client, Compose startup, README, demo, and interview check.
 
-## Questions for the next architecture checkpoint
+## Recommended next milestone
 
-- Will Sarvam accept the normalized tool schemas and make a useful
-  model-selected MCP call in the optional credited smoke?
-- How should the agent present partial price coverage and quality exclusions
-  when it summarizes a recommendation?
-- Controlled comparison is the next high-priority analytical tool after the
-  first working model-selected MCP invocation.
+Run the optional credited live smoke with a real key and inspect its events and
+structured evidence. If the normalized schemas are accepted and the answer
+passes task-level evaluation, the next build milestone is a minimal browser
+client and startup packaging. Controlled comparison remains a later analytical
+extension.
