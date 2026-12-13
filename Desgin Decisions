@@ -1,0 +1,11 @@
+# Infera — Design Decisions
+
+**User and question.** Infera helps an ML platform engineer choose which GPU deployment to test. A typical question is, “For Llama-3.1-8B on the chat-medium workload, which is the cheapest configuration that handles at least 5 requests per second with P99 time to first token under 200 ms?” Answering it in a spreadsheet requires filtering benchmark runs, applying constraints, joining prices and checking missing data.
+
+**1. DuckDB for benchmark analysis.** Infera bundles 2,932 AgentPerfBench runs and loads them into DuckDB on first startup. DuckDB supports the filtering and price joins this question requires without a separately managed database service. Recommendation rules run in deterministic code, and the selected run can be checked with a direct query. The trade-off is that refreshing the benchmark snapshot requires a deliberate import and validation step.
+
+**2. Read-only MCP tools with visible evidence.** The chat service discovers MCP tools and lets DeepSeek V4.1 Flash through Sarvam select a tool. The tools handle lookup, summaries, constrained recommendations and cost estimates. Results include applied constraints, counts and run IDs, which the client shows beside the answer. This makes a recommendation traceable to measured runs. The trade-off is additional orchestration and validation code to handle incomplete tool calls and unsupported model explanations.
+
+**Provider availability.** Sarvam is the primary model provider. If it is unavailable and a Groq key is configured, Infera falls back to Groq and identifies the provider used. This keeps the chat usable during a provider failure, though fallback sends the conversation context and tool results to a second provider. **This describes the intended final implementation and should be included only after automatic fallback is verified.**
+
+**Deliberate omission.** I did not estimate rental prices for hardware absent from the sourced pricing snapshot. Infera reports the cheapest *priced* qualifying configuration and how many qualifying runs lack prices. This limits cost comparisons while avoiding invented procurement figures.
