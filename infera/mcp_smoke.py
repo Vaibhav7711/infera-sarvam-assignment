@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sys
 
 from mcp.client import Client
 
 
 async def inspect_server(url: str, tool_name: str | None, arguments: dict) -> None:
+    error = None
     async with Client(url) as client:
         print(f"Protocol: {client.protocol_version}")
         print(f"Server: {client.server_info.name if client.server_info else 'unknown'}")
@@ -21,7 +23,13 @@ async def inspect_server(url: str, tool_name: str | None, arguments: dict) -> No
         if tool_name:
             print(f"\nCalling {tool_name}")
             result = await client.call_tool(tool_name, arguments)
-            print(json.dumps(result.structured_content, indent=2, default=str))
+            if result.is_error:
+                message = "\n".join(getattr(item, "text", str(item)) for item in result.content)
+                error = f"{tool_name} failed: {message}"
+            else:
+                print(json.dumps(result.structured_content, indent=2, default=str))
+    if error:
+        raise RuntimeError(error)
 
 
 def main() -> None:
@@ -33,7 +41,11 @@ def main() -> None:
     arguments = json.loads(options.args)
     if not isinstance(arguments, dict):
         parser.error("--args must contain a JSON object")
-    asyncio.run(inspect_server(options.url, options.tool, arguments))
+    try:
+        asyncio.run(inspect_server(options.url, options.tool, arguments))
+    except Exception as exc:
+        print(f"MCP smoke error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
 
 
 if __name__ == "__main__":

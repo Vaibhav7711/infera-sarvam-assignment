@@ -1,9 +1,9 @@
 # Infera
 
-Infera is an in-progress inference benchmark copilot for ML platform engineers.
-This repository contains the data and deterministic analytics foundation and
-an independent read-only MCP server. The chat client, Sarvam model integration,
-and Docker Compose startup are planned next.
+Infera is an inference benchmark copilot for ML platform engineers. This
+checkpoint contains deterministic DuckDB analytics, an independent read-only
+MCP server, and a bounded DeepSeek V4.1 Flash chat agent through Sarvam Token
+Factory. A frontend and Compose startup remain future work.
 
 The bundled AgentPerfBench `trace_replay` snapshot contains 2,932 benchmark
 runs. The analytical layer can retrieve runs, report data quality, estimate
@@ -20,9 +20,11 @@ uv sync --group dev
 uv run pytest -q
 ```
 
-The offline suite covers the source import, quality flags, a four-run
-recommendation fixture, pricing, categorical validation, and real MCP
-discovery and invocation over Streamable HTTP. It uses no model credits.
+The offline suite covers the source import, quality flags, recommendation and
+pricing behavior, strict MCP validation, real Streamable HTTP discovery and
+invocation, and a scripted model driving the agent through the real MCP server.
+It also checks the OpenAI-compatible HTTP request with a mock transport. It
+uses no model credits.
 
 ## Run the MCP server
 
@@ -45,6 +47,27 @@ uv run python -m infera.mcp_smoke --tool recommend_deployment --args '{"request"
 The client prints the negotiated protocol version, discovered tool definitions,
 and structured result. The cost example reports the priced winner and the
 unpriced configurations it cannot rank.
+
+## Chat through Sarvam
+
+With the MCP server running in one terminal, set `SARVAM_API_KEY` in the shell
+environment and run in another:
+
+```sh
+uv run python -m infera.chat_cli --events
+```
+
+The optional credited live smoke asks for a measured recommendation and exits
+successfully only when Sarvam selects and executes an MCP tool:
+
+```sh
+uv run python -m infera.live_smoke
+```
+
+`INFERA_MCP_URL` changes the MCP endpoint. The CLI keeps the last six user and
+assistant turns. The model key stays in the environment and is never written
+to the repository. Without a key, the offline tests still cover agent control
+flow; no live model outcome is claimed.
 
 See [architecture](ARCHITECTURE.md), [data source](data/SOURCE.md),
 [column profile](data/PROFILE.md), and the

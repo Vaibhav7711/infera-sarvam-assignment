@@ -7,6 +7,7 @@ from typing import Any
 
 from .database import DATASET_VERSION
 from .models import BenchmarkQuery, CostRequest, RecommendationRequest
+from .quality import combined_warnings, public_run, run_warnings
 from .repository import BenchmarkRepository
 
 
@@ -175,13 +176,7 @@ class BenchmarkAnalytics:
             f"ORDER BY {invalid_last}{request.sort_by} {order}, run_id ASC LIMIT ? OFFSET ?",
             [*parameters, request.limit, request.offset],
         )
-        warnings = []
-        if any(row["partial_completion_inferred"] for row in rows):
-            warnings.append("Some runs imply fewer completed requests than requested.")
-        if any(row["zero_token_or_ttft_metric"] or row["zero_itl_metric"] for row in rows):
-            warnings.append("Some returned metric values are zero and may be unavailable.")
-        if any(row["approximate_weight_memory_exceeds_vram"] for row in rows):
-            warnings.append("Some runs have approximate BF16 weight size above listed GPU memory; offloading is unknown.")
+        warnings = combined_warnings(rows)
         if request.quality_mode != "validated":
             warnings.append("Exploratory measurements may fail recommendation quality checks.")
         status = "success" if total else "no_matching_records"
@@ -193,7 +188,7 @@ class BenchmarkAnalytics:
         }.get(status)
         return _result(
             status,
-            rows,
+            [public_run(row) for row in rows],
             metadata={
                 "raw_matching_records": raw_total,
                 "quality_excluded_records": raw_total - total if request.quality_mode == "validated" else 0,
@@ -230,13 +225,19 @@ class BenchmarkAnalytics:
                 return _result(
                     "missing_data", {"run_id": request.run_id, "hardware": run["hardware"]},
                     metadata={"reason": "price_unavailable"},
-                    warnings=["No hourly price is available for this hardware configuration."],
+                    warnings=[*run_warnings(run), "No hourly price is available for this hardware configuration."],
                 )
             price, price_source = stored[0]["hourly_usd"], stored[0]["source"]
             price_source_url = stored[0]["source_url"]
             price_observed_on = stored[0]["checked_on"].isoformat()
             provider_configuration = stored[0]["provider_configuration"]
 
+        if run["request_throughput"] <= 0:
+            return _result(
+                "insufficient_evidence", {"run_id": request.run_id},
+                metadata={"reason": "request_throughput_unavailable"},
+                warnings=[*run_warnings(run), "Positive request throughput is required for per-unit cost."],
+            )
         effective_seconds = 3600 * request.utilization
         data = {
             "run_id": request.run_id,
@@ -255,7 +256,7 @@ class BenchmarkAnalytics:
             "price_observed_on": price_observed_on,
             "provider_configuration": provider_configuration,
         }
-        warnings = []
+        warnings = run_warnings(run)
         if run["partial_completion_inferred"]:
             warnings.append(
                 "This run implies incomplete requests; per-unit cost uses its successful-request throughput."
@@ -324,6 +325,9 @@ class BenchmarkAnalytics:
         metadata = {
             "raw_matching_records": raw_count,
             "quality_excluded_records": quality_excluded,
+            "general_quality_eligible_records": len(candidates),
+            "required_metric_available_records": len(candidates),
+            "required_metric_excluded_records": 0,
             "performance_qualified_records": 0,
             "priced_qualifying_records": 0,
             "unpriced_qualifying_records": 0,
@@ -341,8 +345,21 @@ class BenchmarkAnalytics:
                 warnings=["All matching measured runs were excluded by the recommendation quality policy."],
             )
 
+        metric_available = [
+            run for run in candidates
+            if request.max_p99_itl_ms is None or not run["zero_itl_metric"]
+        ]
+        metadata["required_metric_available_records"] = len(metric_available)
+        metadata["required_metric_excluded_records"] = len(candidates) - len(metric_available)
+        if not metric_available:
+            return _result(
+                "insufficient_evidence", [],
+                metadata={**metadata, "reason": "required_metric_unavailable"},
+                warnings=["All generally valid runs lack a required metric measurement."],
+            )
+
         eligible = []
-        for run in candidates:
+        for run in metric_available:
             if not meets_performance(run):
                 continue
             run["gpu_count"] = _gpu_count(run["hardware"])
@@ -391,6 +408,8 @@ class BenchmarkAnalytics:
             run["hourly_usd"] = details["hourly_usd"] if details else None
             run["price_source"] = details["source"] if details else None
         warnings = []
+        if quality_excluded:
+            warnings.append(f"{quality_excluded} matching recorded runs were excluded by the general quality policy.")
         if request.objective == "min_hourly_cost":
             eligible = [run for run in eligible if run["hourly_usd"] is not None]
             if missing_price_hardware:
@@ -427,9 +446,10 @@ class BenchmarkAnalytics:
                     if request.max_p99_e2el_ms is not None else None
                 ),
             }
+        warnings.extend(w for w in combined_warnings(selected) if w not in warnings)
         return _result(
             "partial_coverage" if request.objective == "min_hourly_cost" and missing_price_hardware else "success",
-            selected,
+            [public_run(run) for run in selected],
             metadata={
                 **metadata,
                 "returned_records": len(selected),

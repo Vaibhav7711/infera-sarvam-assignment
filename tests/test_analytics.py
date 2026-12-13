@@ -182,6 +182,8 @@ def test_zero_itl_is_metric_specific(analytics):
     assert run["status"] == "success"
     assert run["data"][0]["run_id"] == "bfa85d41cc6c"
     assert run["data"][0]["zero_itl_metric"] is True
+    assert run["data"][0]["p99_itl_ms"] is None
+    assert any("ITL" in warning for warning in run["warnings"])
 
     common = dict(
         model="gpt-oss-20b", profile="coding-singleturn", concurrency=1,
@@ -192,4 +194,25 @@ def test_zero_itl_is_metric_specific(analytics):
         RecommendationRequest(**common, max_p99_itl_ms=1000)
     )
     assert throughput["status"] == "success"
-    assert itl["status"] == "infeasible"
+    assert itl["status"] == "insufficient_evidence"
+    assert itl["metadata"]["reason"] == "required_metric_unavailable"
+
+
+def test_h100x2_missing_itl_and_memory_warning(analytics):
+    base = dict(model="gpt-oss-20b", profile="coding-singleturn",
+                allowed_hardware=["H100x2"], allowed_engines=["vllm"])
+    ranked = analytics.recommend_deployment(RecommendationRequest(**base))
+    assert ranked["status"] == "success"
+    assert ranked["metadata"]["general_quality_eligible_records"] == 5
+    assert all(row["p99_itl_ms"] is None for row in ranked["data"])
+    assert any("ITL" in warning for warning in ranked["warnings"])
+    constrained = analytics.recommend_deployment(
+        RecommendationRequest(**base, max_p99_itl_ms=10000))
+    assert constrained["status"] == "insufficient_evidence"
+    assert constrained["metadata"]["required_metric_excluded_records"] == 5
+    assert constrained["metadata"]["required_metric_available_records"] == 0
+
+    cost = analytics.estimate_deployment_cost(
+        CostRequest(run_id="81de98fb753b", hourly_usd=4.89))
+    assert cost["status"] == "success"
+    assert any("memory" in warning.lower() for warning in cost["warnings"])

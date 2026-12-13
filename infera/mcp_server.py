@@ -13,6 +13,7 @@ from pydantic import Field
 from .analytics import BenchmarkAnalytics
 from .database import initialize_database
 from .models import BenchmarkQuery, CostRequest, RecommendationRequest
+from .mcp_validation import StrictToolArguments
 from .repository import BenchmarkRepository
 
 
@@ -35,6 +36,7 @@ def create_server(database_path: Path = DEFAULT_DATABASE) -> MCPServer:
             "Cost answers require a recorded or user-supplied hardware price."
         ),
     )
+    server.middleware.append(StrictToolArguments(server))
 
     @server.tool(
         description=(

@@ -65,6 +65,7 @@ def test_streamable_http_discovery_and_sequential_calls(mcp_url):
                 Draft202012Validator.check_schema(tool.input_schema)
                 assert tool.annotations.read_only_hint is True
                 assert tool.description
+                assert tool.input_schema["additionalProperties"] is False
                 assert len(json.dumps(tool.input_schema)) < 5000
                 definitions = tool.input_schema.get("$defs", {})
                 stack = [tool.input_schema]
@@ -136,6 +137,30 @@ def test_streamable_http_discovery_and_sequential_calls(mcp_url):
             assert not invalid.is_error
             assert invalid.structured_content["status"] == "invalid_input"
 
+            misplaced = await client.call_tool(
+                "recommend_deployment",
+                {
+                    "request": {
+                        "model": "Llama-3.1-8B", "profile": "chat-medium",
+                        "objective": "min_hourly_cost", "min_request_throughput": 5,
+                        "max_p99_ttft_ms": 200, "limit": 1,
+                    },
+                    "allowed_hardware": ["H100"],
+                },
+            )
+            assert misplaced.is_error
+            assert "allowed_hardware" in misplaced.content[0].text
+            assert misplaced.structured_content is None
+
+            nested_extra = await client.call_tool(
+                "recommend_deployment",
+                {"request": {
+                    "model": "Llama-3.1-8B", "profile": "chat-medium",
+                    "unexpected_constraint": 1,
+                }},
+            )
+            assert nested_extra.is_error
+
             insufficient = await client.call_tool(
                 "recommend_deployment",
                 {"request": {
@@ -168,3 +193,14 @@ def test_streamable_http_discovery_and_sequential_calls(mcp_url):
             assert len((await legacy_client.list_tools()).tools) == 4
 
     asyncio.run(check())
+
+
+def test_smoke_client_exits_nonzero_on_tool_error(mcp_url):
+    process = subprocess.run(
+        [sys.executable, "-m", "infera.mcp_smoke", "--url", mcp_url,
+         "--tool", "query_benchmarks", "--args", '{"request":{"limit":999}}'],
+        capture_output=True, text=True, timeout=20,
+    )
+    assert process.returncode != 0
+    assert "query_benchmarks failed" in process.stderr
+    assert "limit" in process.stderr

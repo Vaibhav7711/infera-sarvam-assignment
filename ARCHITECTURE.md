@@ -38,14 +38,15 @@ unmeasured cost.
    applicable taxes are additional.
 4. **Analytical boundary.** Domain functions return structured, bounded results
    from parameterized DuckDB queries. MCP tools call these functions. The
-   future model will select tools while the domain layer performs arithmetic,
+   model selects tools while the domain layer performs arithmetic,
    quality checks, and filtering. Semantic category mistakes return
    `invalid_input` with valid catalog values. Unsupported combinations return
    `no_matching_records`. Quality exclusions return `insufficient_evidence`.
    Performance constraints with no eligible measured run return `infeasible`.
-5. **Backend topology.** The planned FastAPI chat service and independent MCP
-   server are the two backend services. The MCP server owns DuckDB. The chat
-   service will connect over Streamable HTTP and keep the Sarvam key private.
+5. **Backend topology.** The independent MCP server owns DuckDB. A terminal chat
+   client currently hosts the agent and connects over Streamable HTTP. A chat
+   API can wrap the independently testable orchestrator later. The Sarvam key
+   remains in the chat process environment.
 6. **Table scope.** Model and hardware specifications have small source-backed
    tables because they support quality checks. Workload profiles are already
    named in the raw rows, and deployment metrics are derived from each run and
@@ -66,11 +67,81 @@ unmeasured cost.
    Their annotations declare read-only, idempotent, closed-world behavior.
    Domain outcomes use structured `status`, `data`, `metadata`, `assumptions`,
    and `warnings`. Malformed tool arguments and unknown names produce MCP tool
-   errors. The output schema currently describes a generic object because
+   errors. Strict server middleware checks raw top-level arguments before the
+   SDK's generated outer model can discard extras. Discovery advertises
+   `additionalProperties: false`; nested Pydantic request models already
+   forbid extras. The chat gateway validates against both provider and MCP
+   schemas before execution. The output schema remains generic because
    individual tools can return different data shapes. Input schemas contain
    one `request` object and a local `$defs` reference to its Pydantic model.
-   The references resolve in the MCP client. The Sarvam adapter must verify
-   function-schema compatibility before forwarding them to the model.
+   The references resolve in the MCP client. Heterogeneous result data make
+   a fully typed envelope a larger refactor, deferred after first integration.
+
+## Phase 3 agent lifecycle
+
+The Python orchestrator in `infera/agent.py` accepts a model provider and an
+MCP URL, so tests inject a scripted provider without FastAPI or model credits.
+Each user turn opens one official SDK `Client`, negotiates capabilities,
+discovers all tool pages, caches definitions for that connection, and closes
+the connection after the turn. The next turn refreshes definitions. MCP
+traffic uses a transport-specific HTTP client with `trust_env=False`, so
+proxy variables cannot divert local or internal calls; Sarvam keeps normal proxy
+behavior.
+
+The registry retains the original discovered input schema. The provider
+adapter inlines local `$defs` references and, for the three single-`request`
+tools, exposes the request fields at the provider function root. This
+reversible flattening retains required fields, enums, defaults, numeric
+limits, descriptions, and `additionalProperties`. The chat boundary validates
+the model's JSON against this schema, wraps it into `{"request": ...}` and
+validates against the original MCP schema. `get_catalog` stays unwrapped.
+This conservative normalization is used because live provider schema
+acceptance could not be checked without a key; a credited live test remains.
+
+The Sarvam adapter uses the OpenAI Python client with base URL
+`https://api.sarvam.ai/v2`, model `deepseekv4.1-flash-1017`, Bearer
+authentication from `SARVAM_API_KEY`, and `POST /v2/chat/completions` with
+`messages`, discovered function `tools`, `tool_choice="auto"`, and
+`max_tokens=2048`. It reads `message.tool_calls`, keeps each assistant
+tool-call message intact, appends a `role="tool"` message with the matching
+`tool_call_id`, and invokes the model again. The documented protocol is in
+[Sarvam Chat Completion V2](https://docs.sarvam.ai/api-reference/chat/chat-completions-v2)
+and [Sarvam tool calling](https://docs.sarvam.ai/api/token-factory/chat-completions).
+Private `reasoning_content` is never stored or emitted.
+
+There is no hardcoded question-to-tool routing. The loop permits up to six
+model iterations and ten tool calls per user turn, both configurable. Calls
+run sequentially so multiple calls in one response remain ordered. Provider,
+tool, and overall timeouts are separate. The provider retries a transient
+connection, rate, or server error once and has SDK retries disabled. Exact
+repeated calls stop the turn. Malformed JSON, unknown tools, or invalid
+arguments become bounded tool errors that the model can repair. MCP execution
+errors also become tool observations. Domain statuses such as `infeasible`
+and `insufficient_evidence` remain normal structured results. Cancellation
+propagates and context managers close resources.
+
+Each turn emits request ID, iteration, provider timing and token usage when
+available, validated tool arguments, tool timing, domain status or error
+category, and total duration. Full tool results are retained separately for
+future UI rendering; model observations cap large row lists. The session
+keeps the last six user/assistant turns for follow-up changes. A lightweight
+guard rejects an unsupported numeric answer when no tool ran. It cannot
+verify every natural-language claim, so answer grounding still depends on
+the system instruction and visible tool observations.
+
+## Verification at this checkpoint
+
+The default suite uses a scripted model with the actual MCP server and
+database. It covers single and multiple calls, call IDs, recommendation then
+cost, invalid and misplaced arguments, unknown tools, repeated calls,
+iteration and call budgets, provider timeout, connection failure, domain
+outcomes, and follow-up context. A mock HTTP transport checks the Sarvam
+request shape. The Phase 3 checkpoint suite passed **29 tests** locally with
+`uv run pytest -q` on 2026-12-13. `python -m infera.live_smoke` is the
+optional credited test.
+No live Sarvam call was run because `SARVAM_API_KEY` was unavailable in this
+workspace. Provider acceptance of the normalized function schemas and
+model-selected behavior therefore remain live verification items.
 
 ## Alternatives and trade-offs
 
@@ -111,13 +182,13 @@ discovered schemas are authoritative.
 - [x] Test source validation, analytics, and rule behavior offline.
 - [x] Expose domain functions through a real MCP server.
 - [x] Test discovery and tool calls over actual Streamable HTTP.
-- [ ] Implement the Sarvam adapter and bounded model-selected tool loop.
+- [x] Implement the Sarvam adapter and bounded model-selected tool loop.
 - [ ] Deliver a browser client, Compose startup, README, demo, and interview check.
 
 ## Questions for the next architecture checkpoint
 
-- Will Sarvam accept the SDK's local `$defs` references in discovered function
-  schemas, or should the provider adapter inline those references?
+- Will Sarvam accept the normalized tool schemas and make a useful
+  model-selected MCP call in the optional credited smoke?
 - How should the agent present partial price coverage and quality exclusions
   when it summarizes a recommendation?
 - Controlled comparison is the next high-priority analytical tool after the
