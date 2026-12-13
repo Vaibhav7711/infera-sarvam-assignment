@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from .provider import ModelReply, ModelToolCall
+from .conversation import AgentSession
 
 
 def _call(name: str, arguments: dict, call_id: str) -> ModelReply:
@@ -34,12 +35,8 @@ SCENARIOS = {
         }, "revise_1"),
         ModelReply(content="The updated shortlist retains the other active constraints.", finish_reason="stop"),
     ],
-    "cost": [
-        _call("estimate_deployment_cost", {"run_id": "23f0b13a6567"}, "cost_1"),
-        ModelReply(content="This is a benchmark-based estimate rather than a production invoice.",
-                   finish_reason="stop"),
-    ],
 }
+SCENARIO_NAMES = (*SCENARIOS, "cost")
 
 
 class ScriptedProvider:
@@ -49,9 +46,20 @@ class ScriptedProvider:
         self._replies = iter(replies)
 
     @classmethod
-    def scenario(cls, name: str) -> "ScriptedProvider":
-        if name not in SCENARIOS:
-            raise ValueError(f"Unknown scripted scenario {name!r}; choose from {', '.join(SCENARIOS)}")
+    def scenario(cls, name: str, session: AgentSession | None = None) -> "ScriptedProvider":
+        if name not in SCENARIO_NAMES:
+            raise ValueError(f"Unknown scripted scenario {name!r}; choose from {', '.join(SCENARIO_NAMES)}")
+        if name == "revise_ttft" and (session is None or session.active_constraints is None):
+            raise ValueError("revise_ttft requires an active recommendation; run cheapest_single_gpu first")
+        if name == "cost":
+            if session is None or not session.active_selection:
+                raise ValueError("cost requires an active selected run; run a recommendation first")
+            run_id = session.active_selection[0]["run_id"]
+            return cls([
+                _call("estimate_deployment_cost", {"run_id": run_id}, "cost_1"),
+                ModelReply(content="This is a benchmark-based estimate rather than a production invoice.",
+                           finish_reason="stop"),
+            ])
         return cls(SCENARIOS[name])
 
     async def complete(self, messages: list[dict], tools: list[dict], *, timeout: float) -> ModelReply:

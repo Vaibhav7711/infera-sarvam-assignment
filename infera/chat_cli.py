@@ -7,20 +7,20 @@ import os
 
 from .agent import Agent, AgentSession
 from .sarvam_provider import SarvamProvider
-from .scripted_provider import SCENARIOS, ScriptedProvider
+from .scripted_provider import SCENARIO_NAMES, ScriptedProvider
 
 
-def make_provider(mode: str, scenario: str):
+def make_provider(mode: str, scenario: str, session: AgentSession | None = None):
     if mode == "sarvam":
         return SarvamProvider()
     if mode == "scripted":
-        return ScriptedProvider.scenario(scenario)
+        return ScriptedProvider.scenario(scenario, session)
     raise ValueError("INFERA_PROVIDER must be sarvam or scripted")
 
 
 async def chat(url: str, show_events: bool, mode: str, scenario: str):
-    provider = make_provider(mode, scenario)
     session = AgentSession()
+    provider = make_provider(mode, scenario, session) if mode == "sarvam" else None
     print(f"Provider mode: {mode}" + (f"; scripted scenario: {scenario}" if mode == "scripted" else ""))
     try:
         while True:
@@ -38,8 +38,8 @@ async def chat(url: str, show_events: bool, mode: str, scenario: str):
                 continue
             if question.startswith("/scenario ") and mode == "scripted":
                 scenario = question.split(maxsplit=1)[1]
-                if scenario not in SCENARIOS:
-                    print("Choose a scenario: " + ", ".join(SCENARIOS))
+                if scenario not in SCENARIO_NAMES:
+                    print("Choose a scenario: " + ", ".join(SCENARIO_NAMES))
                     continue
                 print(f"Scripted scenario: {scenario}")
                 continue
@@ -60,20 +60,25 @@ async def chat(url: str, show_events: bool, mode: str, scenario: str):
                 print(f"Recorded explicit override: {parts[1]} = ${rate:g}/hour")
                 continue
             if mode == "scripted":
-                provider = ScriptedProvider.scenario(scenario)
+                try:
+                    provider = ScriptedProvider.scenario(scenario, session)
+                except ValueError as exc:
+                    print(f"Scripted scenario unavailable: {exc}")
+                    continue
             result = await Agent(provider, url).ask(question, session)
             print(f"Infera> {result.answer}")
             if show_events:
                 print(json.dumps(result.events, indent=2, default=str))
     finally:
-        await provider.close()
+        if provider:
+            await provider.close()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mcp-url", default=os.getenv("INFERA_MCP_URL", "http://127.0.0.1:8001/mcp"))
     parser.add_argument("--events", action="store_true")
-    parser.add_argument("--scenario", choices=sorted(SCENARIOS), default="cheapest_single_gpu")
+    parser.add_argument("--scenario", choices=sorted(SCENARIO_NAMES), default="cheapest_single_gpu")
     options = parser.parse_args()
     asyncio.run(chat(options.mcp_url, options.events, os.getenv("INFERA_PROVIDER", "sarvam"), options.scenario))
 

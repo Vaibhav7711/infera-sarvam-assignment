@@ -104,6 +104,7 @@ class Agent:
                                     *([{"role": "system", "content": session.context()}] if session.context() else []),
                                     *session.history[-12:], {"role": "user", "content": question}]
             seen: set[tuple[str, str]] = set()
+            unresolved_failures: set[tuple[str, str]] = set()
             tool_count = 0
             corrections = 0
             for iteration in range(1, self.max_iterations + 1):
@@ -129,6 +130,14 @@ class Agent:
                     event("failure", iteration, error_category="unexpected_termination")
                     return AgentResult("unexpected_termination", "The model stopped unexpectedly.", request_id)
                 if not reply.tool_calls:
+                    if unresolved_failures:
+                        event("failure", iteration, error_category="unresolved_mcp_execution")
+                        return AgentResult(
+                            "partial_failure",
+                            "A benchmark tool failed before the analytical decision completed. "
+                            "The previous committed selection remains active; retry the request.",
+                            request_id,
+                        )
                     if not reply.content or not reply.content.strip():
                         event("failure", iteration, error_category="empty_completion")
                         return AgentResult("empty_completion", "The model returned an empty answer.", request_id)
@@ -170,6 +179,7 @@ class Agent:
                 for call in reply.tool_calls:
                     tool_count += 1
                     began = time.monotonic()
+                    signature = None
                     try:
                         args = json.loads(call.arguments)
                         definition = gateway.tools.get(call.name)
@@ -184,6 +194,7 @@ class Agent:
                             return AgentResult("repeated_call", "The model repeated an identical tool call.", request_id)
                         result = await gateway.call(call.name, args, overrides, draft.constraints)
                         seen.add(signature)
+                        unresolved_failures.discard(signature)
                         if call.name == "recommend_deployment":
                             draft.record_recommendation(validated["request"], result)
                         observations.append({"tool_call_id": call.id, "tool_name": call.name,
@@ -194,13 +205,17 @@ class Agent:
                               validated_arguments=validated,
                               tool_latency_ms=round((time.monotonic() - began) * 1000, 1),
                               tool_result_status=status)
-                    except (ValueError, ToolArgumentError) as exc:
-                        payload = json.dumps({"error": "invalid_arguments", "message": str(exc)[:1000]})
+                    except (ValueError, ToolArgumentError):
+                        payload = json.dumps({"error": "invalid_arguments",
+                                              "message": "Tool arguments were rejected; check the tool schema."})
                         event("tool_error", iteration, tool_name=call.name, tool_call_id=call.id,
                               tool_latency_ms=round((time.monotonic() - began) * 1000, 1),
                               tool_result_status="error", error_category="invalid_arguments")
-                    except Exception as exc:
-                        payload = json.dumps({"error": "mcp_execution", "message": str(exc)[:1000]})
+                    except Exception:
+                        if signature is not None:
+                            unresolved_failures.add(signature)
+                        payload = json.dumps({"error": "mcp_execution",
+                                              "message": "The analytical tool failed; retry if appropriate."})
                         event("tool_error", iteration, tool_name=call.name, tool_call_id=call.id,
                               tool_latency_ms=round((time.monotonic() - began) * 1000, 1),
                               tool_result_status="error", error_category="mcp_execution")

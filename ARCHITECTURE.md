@@ -1,4 +1,4 @@
-# Infera architecture — Phase 3.1
+# Infera architecture — Phase 3.2
 
 ## User and decision
 
@@ -78,7 +78,9 @@ staged during a turn and committed only after a completed answer. Infeasible
 results retain applied constraints but clear the active selection. Provider or
 MCP infrastructure failure preserves the previous committed decision. `/reset`
 explicitly clears a session; no regex extracts or rewrites user constraints.
-Callers must keep sessions separate and serialize turns within one session.
+The FastAPI service keeps sessions separate and serializes turns within one
+session using a per-session lock. Sessions have a sliding one-hour expiry and a
+500-session cap by default; neither state nor history survives a restart.
 
 Supplier rates are removed from model-facing tool schemas. The CLI records a
 user's explicit `/price HARDWARE RATE` or `/run-price RUN_ID RATE` action, and
@@ -108,22 +110,53 @@ never treated as successful final answers. Events include request ID,
 iteration, validated arguments, timings, usage when available, domain status,
 provider mode and error category.
 
+Non-success domain responses are rendered separately from successful benchmark
+rows, so invalid input and insufficient evidence cannot be mistaken for runs.
+Query answers include all available measured throughput and latency metrics,
+including P99 TTFT, TPOT, ITL and end-to-end latency. An unresolved MCP
+execution failure marks the turn `partial_failure` and prevents a staged
+recommendation from becoming committed state, even if a prior tool succeeded.
+Tool exceptions sent back to the model use safe error categories rather than
+raw exception strings.
+
 The deterministic cards protect common numerical and attribution errors.
 Qualitative explanation and model choice of `new` versus `revise` still depend
 on model quality. A live provider may reject the adapted tool schemas or make
 a poor tool choice; that remains unverified without credentials.
 
-## Verification and next milestone
+## FastAPI and Compose topology
 
-The complete offline suite passed **60 tests** with `uv run pytest -q` on
+`POST /api/chat` wraps the existing agent and returns `answer`, structured
+`evidence`, `request_id`, `provider_mode`, `session_id`, `status`, and tool
+execution summaries. The summaries include tool name, call ID, measured
+latency, domain status and safe error category; raw tool arguments and private
+reasoning are not returned. `POST /api/session/reset` clears a known session.
+`GET /api/health` checks the process, while `GET /api/ready` checks provider
+configuration and performs MCP tool discovery. Production defaults to Sarvam;
+missing credentials make readiness fail and never trigger scripted mode.
+
+Compose has exactly two backend services. `chat-service` publishes host port
+8000 and alone receives `SARVAM_API_KEY`. `mcp-server` binds to 0.0.0.0:8001
+inside the Compose network without a published host port. Its DuckDB database
+is initialized from the bundled Parquet and pricing files on startup. The chat
+service targets `http://mcp-server:8001/mcp` and starts only after the MCP
+health check succeeds. The Dockerfile separates locked dependency installation
+from source copying to preserve build cache. It uses architecture-neutral
+Python and uv images and installs platform-specific wheels for each build.
+
+## Verification and remaining scope
+
+The complete offline suite passed **68 tests** with `uv run pytest -q` on
 2026-12-13. It covers real MCP HTTP and DuckDB, schema discovery and strict
 validation, state revision/removal/reset, staged rollback, infeasible selection
 clearing, price precedence including first direct H100 estimate, cross-row
-attribution, provider termination and deadlines, scripted mode, and session
-isolation. An HTTP mock checks Sarvam request shape. No live Sarvam call was
-run because `SARVAM_API_KEY` was unavailable.
+attribution, provider termination and deadlines, scripted mode, session
+isolation, all four Phase 3.2 regressions, and the HTTP API. An HTTP mock checks
+Sarvam request shape. An Apple Silicon ARM64 Docker Compose build started both
+healthy services; a host HTTP smoke covered readiness, recommendation,
+follow-up revision, cost estimation and reset. MCP discovery from the chat
+container found all four tools. A Linux AMD64 image build completed. No live
+Sarvam call was run because `SARVAM_API_KEY` was unavailable.
 
-Next, run the optional credited live smoke with a real key and inspect the
-operation schema and evidence. After that verification, build the minimal
-browser client and startup packaging. The frontend and advanced comparison
-tool remain outside Phase 3.1.
+The remaining validation is an optional credited live Sarvam smoke with a real
+key. Frontend work and an advanced comparison tool remain outside Phase 3.2.
