@@ -1,0 +1,19 @@
+[project]
+name = "infera"
+version = "0.1.0"
+description = "Measured inference benchmark analytics for ML platform engineers"
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb>=1.4,<3",
+    "pydantic>=2.12,<3",
+]
+
+[dependency-groups]
+dev = ["pytest>=9,<10"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
