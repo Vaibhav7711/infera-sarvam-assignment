@@ -37,6 +37,17 @@ def _inline_refs(value, definitions):
     return {key: _inline_refs(item, definitions) for key, item in value.items() if key != "$defs"}
 
 
+def _strip_titles(value):
+    """Drop non-semantic JSON Schema titles from model-facing schemas to save prompt tokens."""
+    if isinstance(value, list):
+        return [_strip_titles(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {key: ({name: _strip_titles(schema) for name, schema in item.items()} if key == "properties"
+                  else _strip_titles(item))
+            for key, item in value.items() if not (key == "title" and isinstance(item, str))}
+
+
 @dataclass
 class ToolDefinition:
     name: str
@@ -52,7 +63,7 @@ class ToolDefinition:
         flattened = set(schema.get("properties", {})) == {"request"} and schema.get("required") == ["request"]
         if flattened:
             schema = schema["properties"]["request"]
-        provider_schema = copy.deepcopy(schema)
+        provider_schema = _strip_titles(copy.deepcopy(schema))
         controlled = APP_CONTROLLED_FIELDS.get(tool.name, set())
         for field in controlled:
             provider_schema.get("properties", {}).pop(field, None)

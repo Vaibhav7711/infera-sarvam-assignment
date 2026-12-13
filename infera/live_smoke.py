@@ -1,4 +1,4 @@
-"""Optional credited smoke: require a genuine Sarvam-selected MCP tool call."""
+"""Optional credited smoke: require a genuine model-selected MCP tool call (Sarvam or Groq)."""
 
 import asyncio
 import json
@@ -7,7 +7,7 @@ import re
 import sys
 
 from .agent import Agent
-from .sarvam_provider import SarvamProvider
+from .providers import LIVE_PROVIDERS
 
 
 QUESTION = ("For Llama-3.1-8B on chat-medium, recommend one measured deployment "
@@ -46,10 +46,15 @@ def evaluate_live_result(result) -> list[str]:
 
 
 async def main():
-    if not os.getenv("SARVAM_API_KEY"):
-        print("SARVAM_API_KEY is required", file=sys.stderr)
+    mode = os.getenv("INFERA_PROVIDER", "sarvam")
+    if mode not in LIVE_PROVIDERS:
+        print("INFERA_PROVIDER must be sarvam or groq for the live smoke", file=sys.stderr)
         return 2
-    provider = SarvamProvider()
+    provider_class = LIVE_PROVIDERS[mode]
+    if not os.getenv(provider_class.key_env):
+        print(f"{provider_class.key_env} is required", file=sys.stderr)
+        return 2
+    provider = provider_class()
     try:
         result = await Agent(
             provider, os.getenv("INFERA_MCP_URL", "http://127.0.0.1:8001/mcp")

@@ -20,8 +20,10 @@ services:
     image: infera-backend:local
     command: ["python", "-m", "infera.chat_api"]
     environment:
+      # sarvam (default production), groq (temporary live development) or scripted (offline demo).
       INFERA_PROVIDER: ${INFERA_PROVIDER:-sarvam}
       SARVAM_API_KEY: ${SARVAM_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
       INFERA_MCP_URL: http://mcp-server:8001/mcp
       INFERA_CHAT_HOST: 0.0.0.0
       INFERA_CHAT_PORT: "8000"

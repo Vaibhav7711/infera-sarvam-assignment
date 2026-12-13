@@ -262,6 +262,8 @@ class BenchmarkAnalytics:
             "price_source_url": price_source_url,
             "price_observed_on": price_observed_on,
             "provider_configuration": provider_configuration,
+            "operating_hours_per_month": request.operating_hours_per_month,
+            "utilization": request.utilization,
         }
         warnings = run_warnings(run)
         if run["partial_completion_inferred"]:

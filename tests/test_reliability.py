@@ -228,7 +228,8 @@ def test_transient_tool_failure_allows_one_identical_retry(mcp_url, monkeypatch)
 def test_provider_termination_is_not_success(mcp_url, reason, status):
     provider = ScriptedProvider([ModelReply(content="The winner is", finish_reason=reason)])
     assert run(provider, mcp_url).status == status
-    assert run(ScriptedProvider([ModelReply(content="", finish_reason="stop")]), mcp_url).status == "empty_completion"
+    empty = ModelReply(content="", finish_reason="stop")
+    assert run(ScriptedProvider([empty, empty]), mcp_url).status == "empty_completion"
     partial_call = ModelReply(tool_calls=[call("get_catalog", {})], finish_reason="length")
     result = run(ScriptedProvider([partial_call]), mcp_url)
     assert result.status == "truncated_generation"

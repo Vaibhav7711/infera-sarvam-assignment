@@ -11,9 +11,11 @@ from typing import Any
 
 from .mcp_gateway import MCPGateway, ToolArgumentError
 from .conversation import AgentSession
-from .evidence import combine_explanation, evidence_from_observations, render_authoritative
+from .evidence import (combine_explanation, evidence_from_observations, render_authoritative,
+                       safe_explanation)
 from .grounding import grounded_fallback, unsupported_claims
 from .observation import compact_observation
+from .openai_compatible import ProviderRateLimited
 
 
 SYSTEM = """You assist ML platform engineers using measured AgentPerfBench trace-replay data.
@@ -26,6 +28,10 @@ For recommendations choose operation='new' for an independent analysis or 'revis
 follow-up. On revise, omitted fields inherit existing constraints; use remove for explicit
 deletion. User price overrides are application controlled and unavailable in model arguments.
 Budget limits are distinct from supplier rates. You may answer greetings or ask clarification without a tool.
+Use get_catalog for dataset coverage or run counts by workload profile. Before asking a clarification
+about models, hardware or profiles, mention only values the catalog returned; never invent identifiers.
+When the user changes constraints of the active analysis, call recommend_deployment with
+operation='revise'; an infeasible result is a valid answer, not a reason to switch tools.
 Do not reveal private reasoning.
 """
 
@@ -39,6 +45,8 @@ class AgentResult:
     tool_results: list[dict[str, Any]] = field(default_factory=list)
     evidence: list[dict[str, Any]] = field(default_factory=list)
     provider_mode: str = "unknown"
+    # Model prose safe to display beside structured evidence; None when withheld or absent.
+    explanation: str | None = None
 
 
 class Agent:
@@ -107,6 +115,7 @@ class Agent:
             unresolved_failures: set[tuple[str, str]] = set()
             tool_count = 0
             corrections = 0
+            empty_retries = 0
             for iteration in range(1, self.max_iterations + 1):
                 began = time.monotonic()
                 try:
@@ -118,6 +127,12 @@ class Agent:
                     event("failure", iteration, error_category="provider_timeout",
                           provider_latency_ms=round((time.monotonic() - began) * 1000, 1))
                     return AgentResult("timeout", "The model provider timed out.", request_id)
+                except ProviderRateLimited as exc:
+                    wait = f" Retry in about {round(exc.retry_after)} seconds." if exc.retry_after else " Retry shortly."
+                    event("failure", iteration, error_category="rate_limited",
+                          provider_latency_ms=round((time.monotonic() - began) * 1000, 1))
+                    return AgentResult("rate_limited", "The model provider is rate limiting requests. "
+                                       "No analysis state was changed." + wait, request_id)
                 event("model", iteration, provider_latency_ms=round((time.monotonic() - began) * 1000, 1),
                       token_usage=reply.usage, finish_reason=reply.finish_reason)
                 if reply.finish_reason == "length":
@@ -139,6 +154,11 @@ class Agent:
                             request_id,
                         )
                     if not reply.content or not reply.content.strip():
+                        # Some models occasionally end a turn with no text; retry once within budget.
+                        if empty_retries < 1 and iteration < self.max_iterations:
+                            empty_retries += 1
+                            event("empty_completion_retry", iteration)
+                            continue
                         event("failure", iteration, error_category="empty_completion")
                         return AgentResult("empty_completion", "The model returned an empty answer.", request_id)
                     answer = reply.content.strip()
@@ -162,12 +182,13 @@ class Agent:
                         session.history = session.history[-12:]
                         return AgentResult("grounding_fallback", fallback, request_id)
                     authoritative = render_authoritative(evidence_from_observations(observations))
+                    explanation = safe_explanation(authoritative, answer)
                     answer = combine_explanation(authoritative, answer)
                     session.commit(draft)
                     session.history.extend([{"role": "user", "content": question},
                                             {"role": "assistant", "content": answer}])
                     session.history = session.history[-12:]
-                    return AgentResult("success", answer, request_id)
+                    return AgentResult("success", answer, request_id, explanation=explanation)
 
                 messages.append({"role": "assistant", "content": reply.content,
                                  "tool_calls": [{"id": call.id, "type": "function",

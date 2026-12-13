@@ -41,8 +41,9 @@ def create_server(database_path: Path = DEFAULT_DATABASE) -> MCPServer:
     @server.tool(
         description=(
             "Discover available models, hardware, engines, workload profiles, "
-            "concurrency values, metrics, and raw versus validated coverage. "
-            "Use before selecting categorical inputs or to inspect data coverage. "
+            "concurrency values and metrics, with recorded and validated run counts "
+            "per workload profile. Use for dataset coverage or counts by profile, and "
+            "before choosing or suggesting categorical values. "
             "Do not use for individual run measurements."
         ),
         annotations=READ_ONLY,

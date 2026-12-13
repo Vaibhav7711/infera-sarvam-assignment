@@ -1,4 +1,4 @@
-"""Terminal chat with explicit Sarvam or offline scripted provider mode."""
+"""Terminal chat with an explicit Sarvam, Groq, or offline scripted provider mode."""
 
 import argparse
 import asyncio
@@ -6,21 +6,14 @@ import json
 import os
 
 from .agent import Agent, AgentSession
-from .sarvam_provider import SarvamProvider
+from .providers import make_provider, validate_mode
 from .scripted_provider import SCENARIO_NAMES, ScriptedProvider
-
-
-def make_provider(mode: str, scenario: str, session: AgentSession | None = None):
-    if mode == "sarvam":
-        return SarvamProvider()
-    if mode == "scripted":
-        return ScriptedProvider.scenario(scenario, session)
-    raise ValueError("INFERA_PROVIDER must be sarvam or scripted")
 
 
 async def chat(url: str, show_events: bool, mode: str, scenario: str):
     session = AgentSession()
-    provider = make_provider(mode, scenario, session) if mode == "sarvam" else None
+    validate_mode(mode)
+    provider = make_provider(mode, scenario, session) if mode != "scripted" else None
     print(f"Provider mode: {mode}" + (f"; scripted scenario: {scenario}" if mode == "scripted" else ""))
     try:
         while True:

@@ -24,7 +24,7 @@ SCENARIOS = {
         _call("recommend_deployment", {
             "operation": "new", "model": "Llama-3.1-8B", "profile": "chat-medium",
             "objective": "min_hourly_cost", "max_gpu_count": 1,
-            "min_request_throughput": 5, "max_p99_ttft_ms": 200, "limit": 1,
+            "min_request_throughput": 5, "max_p99_ttft_ms": 200, "limit": 3,
         }, "recommend_1"),
         ModelReply(content="The shortlist uses measured benchmark data and should be validated for production.",
                    finish_reason="stop"),
@@ -37,6 +37,19 @@ SCENARIOS = {
     ],
 }
 SCENARIO_NAMES = (*SCENARIOS, "cost")
+
+# What each fixed scenario actually does, so a client never implies free-text interpretation.
+SCENARIO_DETAILS = (
+    {"name": "cheapest_single_gpu", "label": "Recommend deployment", "requires": None,
+     "prompt": ("Recommend the lowest-cost single-GPU Llama-3.1-8B chat-medium deployment "
+                "with at least 5 requests/s and P99 TTFT at most 200 ms.")},
+    {"name": "revise_ttft", "label": "Tighten TTFT to 150 ms", "requires": "active_analysis",
+     "prompt": "Tighten the P99 TTFT limit to 150 ms and keep the other active constraints."},
+    {"name": "cost", "label": "Estimate monthly cost", "requires": "active_selection",
+     "prompt": "Estimate the hourly and monthly cost of the selected run."},
+    {"name": "catalog", "label": "Coverage by profile", "requires": None,
+     "prompt": "Summarize raw and validated benchmark coverage by workload profile."},
+)
 
 
 class ScriptedProvider:

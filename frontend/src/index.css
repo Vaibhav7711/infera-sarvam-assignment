@@ -1,0 +1,21 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  /* No contextual alternates: identifiers such as 3090x2 must render exactly as stored. */
+  font-feature-settings: "cv11", "calt" 0;
+}
+
+body {
+  @apply bg-white font-sans text-zinc-900;
+}
+
+::selection {
+  @apply bg-indigo-100;
+}
