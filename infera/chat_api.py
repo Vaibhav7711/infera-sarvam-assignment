@@ -148,6 +148,9 @@ def diagnostics(events: list[dict]) -> list[dict]:
                           "detail": event.get("error_type", "")})
         elif event["category"] == "empty_completion_retry":
             found.append({"kind": "empty_completion_retry", "detail": "The model returned no text; retried once."})
+        elif event["category"] == "provider_fallback":
+            found.append({"kind": "provider_fallback", "detail": (
+                f"{event.get('fallback_from')} -> {event.get('fallback_to')}: {event.get('fallback_reason')}")})
     unique = []
     for item in found:  # a correction attempt that repeats the same problem is reported once
         if item not in unique:
@@ -189,6 +192,9 @@ def log_turn(result) -> None:
             logger.warning("request=%s %s=%s%s%s", short, event["category"], event.get("error_category"),
                            f" type={event['error_type']}" if event.get("error_type") else "",
                            f" claims={event['unsupported_claims']}" if event.get("unsupported_claims") else "")
+        elif event["category"] == "provider_fallback":
+            logger.warning("request=%s provider_fallback from=%s to=%s reason=%s", short,
+                           event.get("fallback_from"), event.get("fallback_to"), event.get("fallback_reason"))
         elif event["category"] == "complete":
             logger.info("request=%s complete status=%s provider=%s total_ms=%s", short,
                         event["result_status"], event["provider_mode"], event["total_execution_ms"])
@@ -287,6 +293,7 @@ def create_app(*, provider_mode: str | None = None, mcp_url: str | None = None,
                 "evidence": browser_evidence(result.evidence),
                 "tool_executions": safe_tool_summaries(result.events),
                 "diagnostics": diagnostics(result.events),
+                "fallback": result.fallback,
                 "active_analysis": active_analysis(record.session),
             }
 

@@ -8,22 +8,51 @@ import time
 
 import httpx
 
-from openai import (APIConnectionError, APITimeoutError, AsyncOpenAI, BadRequestError,
-                    InternalServerError, RateLimitError)
+from openai import (APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI,
+                    AuthenticationError, BadRequestError, InternalServerError, NotFoundError,
+                    PermissionDeniedError, RateLimitError)
 
 from .provider import ModelReply, ModelToolCall
 
 
-class ProviderUnreachable(Exception):
+class ProviderFailure(Exception):
+    """A provider-side failure that another provider could serve: credentials, quota,
+    rate limits, connectivity, timeouts, unavailable models and 5xx. Request errors such as
+    a 400 are not provider failures and never trigger failover."""
+
+    category = "provider_failure"
+
+
+class ProviderUnreachable(ProviderFailure):
     """The provider could not be reached or did not answer, after one bounded retry."""
 
+    category = "unreachable"
 
-class ProviderRateLimited(Exception):
-    """The provider refused the request because of a rate or quota limit."""
+
+class ProviderRateLimited(ProviderFailure):
+    """The provider refused the request because of a rate limit."""
+
+    category = "rate_limited"
 
     def __init__(self, retry_after: float | None = None):
         super().__init__("Model provider rate limit reached")
         self.retry_after = retry_after
+
+
+class ProviderAuthError(ProviderFailure):
+    category = "authentication"
+
+
+class ProviderQuotaExhausted(ProviderFailure):
+    category = "quota_exhausted"
+
+
+class ProviderModelUnavailable(ProviderFailure):
+    category = "model_unavailable"
+
+
+class ProviderServerError(ProviderFailure):
+    category = "server_error"
 
 
 def _retry_after(exc: RateLimitError) -> float | None:
@@ -116,8 +145,18 @@ class OpenAICompatibleProvider:
                     await asyncio.sleep(min(0.5, timeout / 10))
                 except InternalServerError:
                     if attempt:
-                        raise
+                        raise ProviderServerError("InternalServerError") from None
                     await asyncio.sleep(min(0.5, timeout / 10))
+                except (AuthenticationError, PermissionDeniedError) as exc:
+                    raise ProviderAuthError(type(exc).__name__) from None
+                except NotFoundError:
+                    raise ProviderModelUnavailable("NotFoundError") from None
+                except APIStatusError as exc:
+                    if exc.status_code == 402:  # e.g. Sarvam "No credits available"
+                        raise ProviderQuotaExhausted("402") from None
+                    if exc.status_code >= 500:
+                        raise ProviderServerError(str(exc.status_code)) from None
+                    raise
 
     async def close(self):
         await self.client.close()

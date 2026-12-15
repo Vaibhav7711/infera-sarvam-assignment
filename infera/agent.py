@@ -15,7 +15,7 @@ from .evidence import (combine_explanation, evidence_from_observations, render_a
                        safe_explanation)
 from .grounding import grounded_fallback, supported_counts, unsupported_claims
 from .observation import compact_observation
-from .openai_compatible import ProviderRateLimited, ProviderUnreachable
+from .openai_compatible import ProviderFailure, ProviderRateLimited, ProviderUnreachable
 
 
 SYSTEM = """You assist ML platform engineers using measured AgentPerfBench trace-replay data.
@@ -62,12 +62,14 @@ class AgentResult:
     provider_mode: str = "unknown"
     # Model prose safe to display beside structured evidence; None when withheld or absent.
     explanation: str | None = None
+    # Set when the primary provider failed and the backup answered: {"from", "to", "reason"}.
+    fallback: dict | None = None
 
 
 class Agent:
     def __init__(self, provider, mcp_url: str, *, max_iterations: int = 6,
                  max_tool_calls: int = 10, tool_timeout: float = 15,
-                 provider_timeout: float = 30, total_timeout: float = 120,
+                 provider_timeout: float = 50, total_timeout: float = 150,
                  max_corrections: int = 1):
         self.provider = provider
         self.mcp_url = mcp_url
@@ -109,12 +111,16 @@ class Agent:
                 event("failure", error_category="provider_failure" if discovered else "mcp_connection",
                       error_type=failure_types(exc))
                 result = AgentResult("error", f"Agent request failed: {type(exc).__name__}", request_id)
+        fallback = getattr(self.provider, "fallback", None)
+        if fallback:
+            event("provider_fallback", **{f"fallback_{key}": value for key, value in fallback.items()})
         event("complete", total_execution_ms=round((time.monotonic() - start) * 1000, 1),
               result_status=result.status, provider_mode=getattr(self.provider, "mode", "test"))
         result.events = events
         result.tool_results = observations
         result.evidence = evidence_from_observations(observations)
         result.provider_mode = getattr(self.provider, "mode", "test")
+        result.fallback = dict(fallback) if fallback else None
         if result.provider_mode == "scripted":
             result.answer = "[SCRIPTED DEVELOPMENT MODE]\n" + result.answer
         return result
@@ -154,6 +160,11 @@ class Agent:
                           provider_latency_ms=round((time.monotonic() - began) * 1000, 1))
                     return AgentResult("rate_limited", "The model provider is rate limiting requests. "
                                        "No analysis state was changed." + wait, request_id)
+                except ProviderFailure as exc:
+                    event("failure", iteration, error_category="provider_unavailable", error_type=exc.category,
+                          provider_latency_ms=round((time.monotonic() - began) * 1000, 1))
+                    return AgentResult("provider_unavailable", "The model service is unavailable right now. "
+                                       "No analysis state was changed; retry shortly.", request_id)
                 event("model", iteration, provider_latency_ms=round((time.monotonic() - began) * 1000, 1),
                       token_usage=reply.usage, finish_reason=reply.finish_reason)
                 if reply.finish_reason == "length":

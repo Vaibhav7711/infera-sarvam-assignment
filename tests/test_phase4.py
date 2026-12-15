@@ -258,7 +258,8 @@ def test_info_and_compiled_frontend_are_served(mcp_url, tmp_path):
         async with client_for(app) as client:
             info = (await client.get("/api/info")).json()
             assert info["provider"] == {"mode": "scripted", "label": "Scripted demo", "model": None,
-                                        "configured": True, "natural_language": False}
+                                        "configured": True, "natural_language": False,
+                                        "primary_configured": True, "fallback": None}
             assert [item["name"] for item in info["scenarios"]] == [
                 "cheapest_single_gpu", "revise_ttft", "cost", "summary", "catalog"]
             assert info["dataset"]["total_runs"] == 2932 and info["dataset"]["profiles"] == 17
